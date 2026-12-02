@@ -881,8 +881,8 @@ fn peer_keys_cached(dir: &Path, ip: &str) -> bool {
 /// 双实例加密全链路：握手 → 密文互发 → 能力撤回。
 ///
 /// A、B 是两套完整网络栈（独立 UDP 端口 + 数据目录），均默认 encrypt=true；
-/// 回环上所有实例的会话键都是对端 IP「127.0.0.1」，各自读写独立数据目录互不
-/// 干扰。撤回环节用第三实例 C（encrypt=false）扮演「同一对端重新上线却不再
+/// 显式绑定 A=.1、B=.2，避免内核选取不同的回环源地址，改变按 IP 识别的会话键。
+/// 撤回环节用第三实例 C（encrypt=false）扮演「同一对端重新上线却不再
 /// 声明 ENCRYPTOPT」：A 必须丢弃其公钥缓存，之后的发送回退明文。
 async fn crypto_roundtrip() -> bool {
     println!("== 场景：双实例加密全链路 ==");
@@ -909,7 +909,7 @@ async fn crypto_roundtrip() -> bool {
     cfg_a.encoding = "utf8".into();
     cfg_a.download_dir = dir_a.join("dl").to_string_lossy().into_owned();
     st_a.set_config(cfg_a);
-    let ctx_a = net::start_network_quiet(st_a.clone(), port_a)
+    let ctx_a = net::start_network_loopback(st_a.clone(), std::net::Ipv4Addr::LOCALHOST, port_a)
         .await
         .expect("start A");
 
@@ -1374,7 +1374,7 @@ async fn offline_file_delivery() -> bool {
     cfg_a.encoding = "utf8".into();
     cfg_a.download_dir = dir_a.join("dl").to_string_lossy().into_owned();
     st_a.set_config(cfg_a);
-    let ctx_a = net::start_network_quiet(st_a.clone(), port_a)
+    let ctx_a = net::start_network_loopback(st_a.clone(), std::net::Ipv4Addr::LOCALHOST, port_a)
         .await
         .expect("start A");
 
