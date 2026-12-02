@@ -31,9 +31,26 @@ jobs:
         run: xcrun -f metal || xcodebuild -downloadComponent MetalToolchain
       - run: cargo build --release --locked
       - run: cargo test --release --locked
+      - if: runner.os == 'macOS'
+        name: Add loopback peers for the protocol self-test
+        run: |
+          for n in 2 3 5 6 7 8; do
+            sudo ifconfig lo0 alias "127.0.0.$n" 255.255.255.255
+          done
       - shell: bash
         run: ./target/release/open-ipmsg --selftest
       - run: cargo install cargo-packager --locked --version 0.11.8
+      - name: Install AppRun with executable permissions for all users
+        if: runner.os == 'Linux'
+        run: |
+          # cargo-packager 0.11.8 uses 0764; appimagetool requires 0755.
+          cd "$RUNNER_TEMP"
+          cache="${XDG_CACHE_HOME:-$HOME/.cache}/.cargo-packager/AppImage"
+          src=https://github.com/tauri-apps/binary-releases/releases/download
+          sha=f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f
+          curl -fsSL --retry 3 "$src/apprun-old/AppRun-x86_64" -o AppRun
+          echo "$sha  AppRun" | sha256sum -c -
+          install -Dm755 "$RUNNER_TEMP/AppRun" "$cache/AppRun-x86_64"
       - shell: bash
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'

@@ -5026,7 +5026,19 @@ mod tests {
     async fn concurrent_identical_encipdict_delivery_persists_and_emits_once_but_acks_both() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let (ctx, st, peer, data_dir) = encipdict_test_ctx("concurrent-dedup").await;
+        let (ctx, st, _, data_dir) = encipdict_test_ctx("concurrent-dedup").await;
+        // Windows may reserve different port ranges for TCP and UDP. Keep both
+        // sockets bound from the start: the peer receives ACKs and serves files on one port.
+        let (peer, listener) = (0..64)
+            .find_map(|_| {
+                let tcp = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+                let udp = std::net::UdpSocket::bind(tcp.local_addr().unwrap()).ok()?;
+                tcp.set_nonblocking(true).unwrap();
+                Some((udp, TcpListener::from_std(tcp).unwrap()))
+            })
+            .expect("no loopback port available for both TCP and UDP");
+        peer.set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
         let sender = crate::crypto::KeyPair::generate().unwrap();
         let from = peer.local_addr().unwrap();
         let key = from.ip().to_string();
@@ -5048,7 +5060,6 @@ mod tests {
         let outer =
             crate::crypto::seal_encipdict(&st.trust.own_keypair().public_key(), &sender, &inner)
                 .unwrap();
-        let listener = TcpListener::bind(from).await.unwrap();
         let download_connections = Arc::new(AtomicUsize::new(0));
         let download_connections_in_server = download_connections.clone();
         let server = tokio::spawn(async move {
