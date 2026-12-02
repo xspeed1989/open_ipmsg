@@ -1,0 +1,1015 @@
+mod message;
+mod view;
+use crate::locale::tr;
+use crate::{net, state::BROADCAST_SESSION_KEY as BROADCAST};
+use gpui::{prelude::*, *};
+use gpui_component::input::{InputEvent, InputState};
+use serde_json::Value;
+use std::{collections::HashMap, future::Future, sync::Arc};
+use tokio::runtime::Handle;
+
+#[derive(Default, Clone)]
+struct Draft {
+    clip: Option<String>,
+    reply: Option<(String, String)>,
+    text: String,
+    paths: Vec<String>,
+    secret: bool,
+    locked: bool,
+}
+struct Recipients {
+    draft: Draft,
+    keys: Vec<String>,
+    forward: bool,
+}
+impl Draft {
+    fn body(&self, text: &str) -> String {
+        match &self.reply {
+            Some((_, q)) => format!("{}{q}{}\n{text}", tr("「"), tr("」")),
+            None => text.to_owned(),
+        }
+    }
+}
+struct Contact {
+    key: String,
+    group: String,
+    host: String,
+    ip: String,
+    away: bool,
+    name: String,
+    unread: u32,
+    unread_ts: u64,
+    online: bool,
+}
+pub struct Chat {
+    desktop: crate::desktop::Desktop,
+    net: Arc<net::NetCtx>,
+    rt: Handle,
+    contacts: Vec<Contact>,
+    key: String,
+    limit: usize,
+    progress: HashMap<(String, u32, u32), (u64, u64)>,
+    messages: Vec<Value>,
+    input: Entity<InputState>,
+    filter: Entity<InputState>,
+    password: Entity<InputState>,
+    drafts: HashMap<String, Draft>,
+    sending: bool,
+    status: String,
+    scroll: ScrollHandle,
+    picker: Option<Recipients>,
+    hits: Vec<Value>,
+    search_epoch: u64,
+    finder: Entity<InputState>,
+    finding: bool,
+    pattern: Option<regex::Regex>,
+    find_index: usize,
+    picker_focus: FocusHandle,
+    emoji_scroll: ScrollHandle,
+    recipient_filter: Entity<InputState>,
+    stickers: Option<Entity<crate::stickers::Stickers>>,
+    self_seed: String,
+    highlighted: Option<(bool, u32)>,
+    unicode: bool,
+    selecting: bool,
+    unlock_pkt: Option<u32>,
+    merged: std::collections::HashSet<(bool, u32)>,
+    settings: Option<Entity<crate::settings::Settings>>,
+}
+fn sealed(m: &Value) -> bool {
+    m["dir"] == "in" && m["unlocked"] != true && (m["locked"] == true || m["secret"] == true)
+}
+fn matches_visible(m: &Value, re: &regex::Regex) -> bool {
+    !sealed(m)
+        && m["recalled"] != true
+        && (m["text"].as_str().is_some_and(|t| re.is_match(t))
+            || m["files"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|f| f["name"].as_str().is_some_and(|n| re.is_match(n))))
+}
+fn string(m: &Value, k: &str) -> String {
+    m[k].as_str().unwrap_or_default().to_owned()
+}
+fn number(m: &Value, k: &str) -> u64 {
+    m[k].as_u64().unwrap_or_default()
+}
+impl Chat {
+    pub fn new(
+        net: Arc<net::NetCtx>,
+        rt: Handle,
+        rx: async_channel::Receiver<()>,
+        actions: async_channel::Sender<crate::desktop::Action>,
+        events: async_channel::Receiver<crate::desktop::Action>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input = cx.new(|cx| {
+            InputState::new(w, cx)
+                .multi_line(true)
+                .rows(3)
+                .placeholder(tr("输入消息"))
+        });
+        let filter = cx.new(|cx| InputState::new(w, cx).placeholder(tr("搜索联系人 / 聊天记录")));
+        cx.subscribe(&filter, |s, i, e, cx| {
+            if matches!(e, InputEvent::Change) {
+                s.search(i.read(cx).value().to_string(), cx);
+            }
+        })
+        .detach();
+        cx.subscribe(&input, |_, _, e, cx| {
+            if matches!(e, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+        let finder = cx.new(|cx| InputState::new(w, cx).placeholder(tr("在本会话中查找")));
+        cx.subscribe(&finder, |s, i, e, cx| {
+            if matches!(e, InputEvent::Change) {
+                let value = i.read(cx).value();
+                let q = value.trim();
+                s.pattern = (!q.is_empty())
+                    .then(|| {
+                        regex::RegexBuilder::new(&regex::escape(q))
+                            .case_insensitive(true)
+                            .build()
+                            .ok()
+                    })
+                    .flatten();
+                s.step_find(None, cx);
+            }
+        })
+        .detach();
+        let recipient_filter = cx.new(|cx| InputState::new(w, cx).placeholder(tr("查找联系人")));
+        cx.subscribe(&recipient_filter, |_, _, e, cx| {
+            if matches!(e, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.observe_window_appearance(w, |s, w, cx| {
+            if s.net.st.config().theme == "system" {
+                crate::settings::apply_theme("system", w, cx);
+                cx.notify();
+            }
+        })
+        .detach();
+        let password = cx.new(|cx| {
+            InputState::new(w, cx)
+                .masked(true)
+                .placeholder(tr("开封口令"))
+        });
+        cx.spawn_in(w, async move |weak, cx| {
+            while rx.recv().await.is_ok() {
+                if weak.update_in(cx, |s, w, cx| s.refresh(w, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.observe_window_activation(w, |s, w, cx| {
+            if w.is_window_active() {
+                s.refresh(w, cx)
+            }
+        })
+        .detach();
+        let desktop = crate::desktop::Desktop::new(&net.st.config(), actions, &rt);
+        if desktop.has_tray {
+            let close = desktop.close_handler();
+            w.on_window_should_close(cx, move |w, _| {
+                close(w);
+                false
+            });
+        }
+        cx.spawn_in(w, async move |weak, cx| {
+            while let Ok(action) = events.recv().await {
+                if weak
+                    .update_in(cx, |s, w, cx| s.handle(action, w, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let first_run = net.st.config().nickname.trim().is_empty();
+        let mut chat = Self {
+            limit: 300,
+            progress: HashMap::new(),
+            desktop,
+            net,
+            rt,
+            contacts: vec![],
+            key: String::new(),
+            messages: vec![],
+            input,
+            filter,
+            password,
+            drafts: HashMap::new(),
+            sending: false,
+            status: String::new(),
+            scroll: ScrollHandle::new(),
+            picker: None,
+            hits: vec![],
+            unicode: false,
+            selecting: false,
+            unlock_pkt: None,
+            merged: Default::default(),
+            settings: None,
+            stickers: None,
+            recipient_filter,
+            finder,
+            finding: false,
+            pattern: None,
+            find_index: 0,
+            picker_focus: cx.focus_handle(),
+            emoji_scroll: ScrollHandle::new(),
+            search_epoch: 0,
+            highlighted: None,
+            self_seed: format!(
+                "self-{}",
+                hostname::get().unwrap_or_default().to_string_lossy()
+            ),
+        };
+        if first_run {
+            chat.open_settings(w, cx);
+        }
+        chat.refresh(w, cx);
+        chat
+    }
+    fn handle(&mut self, a: crate::desktop::Action, w: &mut Window, cx: &mut Context<Self>) {
+        use crate::desktop::Action::*;
+        match a {
+            Transfer(v) => {
+                let k = (
+                    string(&v, "key"),
+                    number(&v, "pkt") as u32,
+                    number(&v, "file_id") as u32,
+                );
+                if v["done"] == true || !v["error"].is_null() {
+                    self.progress.remove(&k);
+                } else {
+                    self.progress
+                        .insert(k, (number(&v, "transferred"), number(&v, "total")));
+                }
+                cx.notify();
+            }
+            Key(id) => {
+                if let Some(a) = self.desktop.key(id) {
+                    self.handle(a, w, cx)
+                }
+            }
+            Open(key) => {
+                cx.activate(true);
+                w.activate_window();
+                let pending = key.or_else(|| {
+                    self.contacts
+                        .iter()
+                        .filter(|c| c.unread > 0)
+                        .max_by_key(|c| c.unread_ts)
+                        .map(|c| c.key.clone())
+                });
+                if let Some(k) = pending {
+                    self.select(k, w, cx)
+                }
+            }
+            Quit => cx.quit(),
+            Shot => crate::shot::start(cx.weak_entity(), self.key.clone(), self.rt.clone(), w, cx),
+            Absence(key, text) => {
+                if key == self.key {
+                    self.error(text, cx)
+                }
+            }
+            Incoming(key) => {
+                if !(w.is_window_active()
+                    && self.key == key
+                    && self.settings.is_none()
+                    && self.picker.is_none())
+                {
+                    self.desktop.notify_message(key, &self.rt);
+                }
+            }
+        }
+    }
+    fn refresh(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let st = &self.net.st;
+        let old_tail = self.messages.last().and_then(|m| m["pkt"].as_u64());
+        let follow = self.scroll.max_offset().height + self.scroll.offset().y <= px(2.);
+        let mut online = st.peers.snapshot();
+        online.sort_by(|a, b| a.nickname.cmp(&b.nickname).then(a.key.cmp(&b.key)));
+        self.contacts = st
+            .history
+            .list_sessions()
+            .into_iter()
+            .map(|s| Contact {
+                online: false,
+                host: s.host,
+                ip: s.ip,
+                away: false,
+                group: s.group,
+                name: if s.key == BROADCAST {
+                    tr("广播").into()
+                } else if s.nickname.is_empty() {
+                    s.key.clone()
+                } else {
+                    s.nickname
+                },
+                key: s.key,
+                unread: s.unread,
+                unread_ts: s.unread_ts,
+            })
+            .collect();
+        for p in online {
+            if st.history.is_hidden(&p.key) {
+                continue;
+            }
+            if let Some(c) = self.contacts.iter_mut().find(|c| c.key == p.key) {
+                c.online = true;
+                c.group = p.group;
+                c.host = p.host;
+                c.ip = p.ip;
+                c.away = p.absence;
+                if !p.nickname.is_empty() {
+                    c.name = p.nickname;
+                }
+            } else {
+                self.contacts.push(Contact {
+                    name: if p.nickname.is_empty() {
+                        p.key.clone()
+                    } else {
+                        p.nickname
+                    },
+                    group: p.group,
+                    host: p.host,
+                    ip: p.ip,
+                    away: p.absence,
+                    key: p.key,
+                    unread: 0,
+                    unread_ts: 0,
+                    online: true,
+                });
+            }
+        }
+        if !self.key.is_empty() {
+            self.messages = st.history.read_history(&self.key, self.limit);
+        }
+        let unread = self.contacts.iter().map(|c| u64::from(c.unread)).sum();
+        self.desktop.update_unread(unread, w);
+        if follow && self.messages.last().and_then(|m| m["pkt"].as_u64()) != old_tail {
+            self.scroll.scroll_to_bottom();
+        }
+        if w.is_window_active() && self.settings.is_none() && self.picker.is_none() {
+            if st.config().auto_open_secret {
+                for m in self
+                    .messages
+                    .iter()
+                    .filter(|m| sealed(m) && m["locked"] != true && m["recalled"] != true)
+                {
+                    let n = self.net.clone();
+                    let key = self.key.clone();
+                    let pkt = number(m, "pkt") as u32;
+                    self.rt.spawn(async move {
+                        let _ = net::unlock_message(&n, &key, pkt, None).await;
+                    });
+                }
+            }
+            let pkts: Vec<_> = self
+                .messages
+                .iter()
+                .filter(|m| m["dir"] == "in" && m["read"] != true && !sealed(m))
+                .filter_map(|m| m["pkt"].as_u64().and_then(|v| v.try_into().ok()))
+                .collect();
+            if !pkts.is_empty() {
+                let n = self.net.clone();
+                let key = self.key.clone();
+                self.rt.spawn(async move {
+                    if net::mark_read_and_receipt(&n, &key, &pkts).await.is_ok() {
+                        n.st.emit(crate::wire::evt::USERS_UPDATED, Value::Null);
+                    }
+                });
+            }
+        }
+        cx.notify();
+    }
+    fn select(&mut self, key: String, w: &mut Window, cx: &mut Context<Self>) {
+        self.drafts.entry(self.key.clone()).or_default().text =
+            self.input.read(cx).value().to_string();
+        self.limit = 300;
+        self.key = key;
+        self.close_find(w, cx);
+        self.settings = None;
+        self.picker = None;
+        self.unicode = false;
+        self.selecting = false;
+        self.unlock_pkt = None;
+        self.merged.clear();
+        self.highlighted = None;
+        self.stickers = None;
+        self.status.clear();
+        self.input.update(cx, |i, cx| {
+            i.set_placeholder(
+                if self.key == BROADCAST {
+                    tr("发广播给全网…")
+                } else {
+                    tr("输入消息…")
+                },
+                w,
+                cx,
+            )
+        });
+        let draft = self.drafts.entry(self.key.clone()).or_default();
+        self.input
+            .update(cx, |s, cx| s.set_value(draft.text.clone(), w, cx));
+        self.password.update(cx, |s, cx| s.set_value("", w, cx));
+        self.refresh(w, cx);
+        self.scroll.scroll_to_bottom();
+        cx.focus_view(&self.input, w);
+    }
+    fn job<F>(&self, f: F, cx: &mut Context<Self>)
+    where
+        F: Future<Output = Result<(), String>> + Send + 'static,
+    {
+        let task = self.rt.spawn(f);
+        cx.spawn(async move |weak, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            let _ = weak.update(cx, |s, cx| {
+                if let Err(e) = result {
+                    s.status = e;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn send(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.key.is_empty() || self.sending || self.settings.is_some() {
+            return;
+        }
+        let key = self.key.clone();
+        let text = self.input.read(cx).value().to_string();
+        let d = self.drafts.entry(key.clone()).or_default().clone();
+        if text.trim().is_empty() && d.paths.is_empty() {
+            return;
+        }
+        self.sending = true;
+        self.status.clear();
+        cx.notify();
+        let n = self.net.clone();
+        let k = key.clone();
+        let t = d.body(&text);
+        let reply = d.reply.clone();
+        let sent = d.paths.clone();
+        let clip_pos = if d.clip.as_ref().is_some_and(|p| sent.first() == Some(p)) {
+            Some(0)
+        } else {
+            None
+        };
+        let task = self.rt.spawn(async move {
+            if k == BROADCAST {
+                net::broadcast_message(&n, &t).await
+            } else {
+                net::send_message_multi_opts(
+                    &n,
+                    &k,
+                    &t,
+                    d.paths,
+                    net::MsgSendOpts {
+                        secret: d.secret,
+                        password: d.locked,
+                        clip_pos,
+                    },
+                )
+                .await
+                .map(|_| ())
+            }
+        });
+        cx.spawn_in(w, async move |weak, cx| {
+            let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            let _ = weak.update_in(cx, |s, w, cx| {
+                s.sending = false;
+                match result {
+                    Err(e) => s.status = e,
+                    Ok(()) => {
+                        let draft = s.drafts.entry(key.clone()).or_default();
+                        draft.paths.retain(|p| !sent.contains(p));
+                        if draft.reply == reply {
+                            draft.reply = None;
+                        }
+                        if draft.text == text {
+                            draft.text.clear()
+                        }
+                        if s.key == key && s.input.read(cx).value().as_ref() == text {
+                            s.input.update(cx, |i, cx| i.set_value("", w, cx));
+                        }
+                        s.scroll.scroll_to_bottom();
+                    }
+                }
+                s.refresh(w, cx);
+            });
+        })
+        .detach();
+    }
+    fn attach(&mut self, dir: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let key = self.key.clone();
+        cx.spawn_in(w, async move |weak, cx| {
+            let dialog = rfd::AsyncFileDialog::new();
+            let files = if dir {
+                dialog.pick_folders().await
+            } else {
+                dialog.pick_files().await
+            };
+            if let Some(files) = files {
+                let _ = weak.update(cx, |s, cx| {
+                    let d = s.drafts.entry(key).or_default();
+                    for f in files {
+                        if let Some(p) = f.path().to_str() {
+                            if !d.paths.iter().any(|x| x == p) {
+                                d.paths.push(p.into());
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+    fn clear(&mut self, k: String, remove: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let who = self
+            .contacts
+            .iter()
+            .find(|c| c.key == k)
+            .map_or(k.as_str(), |c| c.name.as_str());
+        let question = tr(if remove {
+            "确定删除与「{who}」的会话吗？"
+        } else {
+            "确定清空与「{who}」的聊天记录吗？"
+        })
+        .replace("{who}", who);
+        let detail = tr(if remove {
+            "本地聊天记录将被删除且无法恢复（不影响对方）。对方再发消息时会重新出现。"
+        } else {
+            "本地记录将被删除且无法恢复（不影响对方）。"
+        });
+        // The prompt restores the previous focus. A context-menu item may already be gone.
+        cx.focus_view(
+            if self.key.is_empty() {
+                &self.filter
+            } else {
+                &self.input
+            },
+            w,
+        );
+        let answer = w.prompt(
+            PromptLevel::Warning,
+            &question,
+            Some(detail),
+            &[
+                PromptButton::cancel(tr("取消")),
+                PromptButton::ok(tr(if remove { "删除" } else { "清空" })),
+            ],
+            cx,
+        );
+        cx.spawn_in(w, async move |weak, cx| {
+            if answer.await != Ok(1) {
+                return;
+            }
+            let _ = weak.update_in(cx, |s, w, cx| {
+                if remove {
+                    s.net.st.history.delete_contact(&k);
+                    if s.key == k {
+                        s.key.clear();
+                        s.messages.clear();
+                    }
+                    s.drafts.remove(&k);
+                } else {
+                    s.net.st.history.clear_history(&k);
+                }
+                s.hits.clear();
+                s.refresh(w, cx);
+            });
+        })
+        .detach();
+    }
+    fn group(&mut self, cx: &mut Context<Self>) {
+        let mut d = self.drafts.get(&self.key).cloned().unwrap_or_default();
+        d.text = self.input.read(cx).value().to_string();
+        if d.text.trim().is_empty() && d.paths.is_empty() {
+            self.error(tr("先输入消息或选择附件").into(), cx);
+            return;
+        }
+        d.text = d.body(&d.text);
+        self.picker = Some(Recipients {
+            draft: d,
+            keys: self
+                .contacts
+                .iter()
+                .filter(|c| c.key == self.key && c.online)
+                .map(|c| c.key.clone())
+                .collect(),
+            forward: false,
+        });
+        cx.notify();
+    }
+    pub fn error(&mut self, msg: String, cx: &mut Context<Self>) {
+        self.status = msg;
+        cx.notify();
+    }
+    pub fn stage_image(&mut self, key: String, pic: &Image, shot: bool, cx: &mut Context<Self>) {
+        use base64::Engine as _;
+        if shot && self.net.st.config().shot_copy_clipboard {
+            cx.write_to_clipboard(ClipboardItem::new_image(pic));
+        }
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&pic.bytes);
+        match net::stage_clipboard_image(&self.net.st.data_dir, &b64, pic.format.mime_type()) {
+            Ok(path) => {
+                let d = self.drafts.entry(key).or_default();
+                let p = path.to_string_lossy().into_owned();
+                d.paths.insert(0, p.clone());
+                d.clip = Some(p);
+            }
+            Err(e) => self.status = e,
+        }
+        cx.notify();
+    }
+    fn add_paths(&mut self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
+        let d = self.drafts.entry(self.key.clone()).or_default();
+        for path in paths {
+            if let Some(p) = path.to_str() {
+                if path.exists() && !d.paths.iter().any(|s| s == p) {
+                    d.paths.push(p.into());
+                }
+            }
+        }
+        cx.notify();
+    }
+    fn submit_group(&mut self, cx: &mut Context<Self>) {
+        let Some(Recipients { draft: d, keys, .. }) = self.picker.take() else {
+            return;
+        };
+        let n = self.net.clone();
+        self.job(
+            async move {
+                let mut failures = vec![];
+                for k in keys {
+                    let opts = net::MsgSendOpts {
+                        secret: d.secret,
+                        password: d.locked,
+                        clip_pos: if d.clip.is_some() && d.clip.as_ref() == d.paths.first() {
+                            Some(0)
+                        } else {
+                            None
+                        },
+                    };
+                    if let Err(e) =
+                        net::send_message_multi_opts(&n, &k, &d.text, d.paths.clone(), opts).await
+                    {
+                        failures.push(format!("{k}: {e}"));
+                    }
+                }
+                if failures.is_empty() {
+                    Ok(())
+                } else {
+                    Err(failures.join("\n"))
+                }
+            },
+            cx,
+        );
+        cx.notify();
+    }
+    fn merge(&mut self, cx: &mut Context<Self>) {
+        let mut selected: Vec<_> = self
+            .messages
+            .iter()
+            .filter(|m| {
+                !sealed(m)
+                    && m["recalled"] != true
+                    && self
+                        .merged
+                        .contains(&(m["dir"] == "out", number(m, "pkt") as u32))
+            })
+            .collect();
+        selected.sort_by_key(|m| number(m, "ts"));
+        let text = selected
+            .into_iter()
+            .map(|m| {
+                let name = if m["dir"] == "out" {
+                    tr("我").into()
+                } else {
+                    string(&m["peer"], "nickname")
+                };
+                let mut parts = vec![format!("[{name}] {}", string(m, "text"))];
+                parts.extend(
+                    m["files"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|f| string(f, "name")),
+                );
+                parts.join(" ")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !text.is_empty() {
+            self.picker = Some(Recipients {
+                draft: Draft {
+                    text,
+                    ..Default::default()
+                },
+                keys: vec![],
+                forward: true,
+            });
+        }
+        self.selecting = false;
+        self.merged.clear();
+        cx.notify();
+    }
+    fn finish_unlock(&mut self, submit: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pkt) = self.unlock_pkt.take().filter(|_| submit) {
+            let pass = self.password.read(cx).value().to_string();
+            let (n, k) = (self.net.clone(), self.key.clone());
+            self.job(
+                async move { net::unlock_message(&n, &k, pkt, Some(pass)).await },
+                cx,
+            );
+        }
+        self.password.update(cx, |i, cx| i.set_value("", w, cx));
+        cx.focus_view(&self.input, w);
+        cx.notify();
+    }
+    fn find_hits(&self) -> Vec<usize> {
+        let Some(re) = &self.pattern else {
+            return vec![];
+        };
+        self.messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| matches_visible(m, re))
+            .map(|(i, _)| i)
+            .collect()
+    }
+    fn step_find(&mut self, delta: Option<isize>, cx: &mut Context<Self>) {
+        let hits = self.find_hits();
+        self.highlighted = None;
+        if !hits.is_empty() {
+            self.find_index = delta.map_or(hits.len() - 1, |d| {
+                (self.find_index as isize + d).rem_euclid(hits.len() as isize) as usize
+            });
+            let i = hits[self.find_index];
+            let m = &self.messages[i];
+            self.highlighted = Some((m["dir"] == "out", number(m, "pkt") as u32));
+            self.scroll
+                .scroll_to_item(i + usize::from(self.messages.len() == self.limit));
+        }
+        cx.notify();
+    }
+    fn close_find(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.finding = false;
+        self.pattern = None;
+        self.highlighted = None;
+        self.finder.update(cx, |i, cx| i.set_value("", w, cx));
+    }
+    fn key_down(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if self.unlock_pkt.is_some() {
+            let k = e.keystroke.key.as_str();
+            if k == "escape"
+                || (k == "enter"
+                    && !e.is_held
+                    && self
+                        .password
+                        .update(cx, |i, cx| i.marked_text_range(w, cx).is_none()))
+            {
+                self.finish_unlock(k == "enter", w, cx);
+                cx.stop_propagation();
+                w.prevent_default();
+            }
+            return;
+        }
+        if let Some(view) = &self.settings {
+            let handled = view.update(cx, |s, cx| {
+                if s.record(e, w, cx) {
+                    return true;
+                }
+                if e.keystroke.key == "escape" {
+                    s.dismiss(cx);
+                    return true;
+                }
+                false
+            });
+            if handled {
+                cx.stop_propagation();
+                w.prevent_default();
+            }
+            return;
+        }
+        if e.keystroke.key == "escape" && (self.picker.is_some() || self.unicode || self.selecting)
+        {
+            self.settings = None;
+            self.picker = None;
+            self.unicode = false;
+            self.stickers = None;
+            self.selecting = false;
+            self.merged.clear();
+            cx.focus_view(&self.input, w);
+            self.refresh(w, cx);
+            w.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if self.picker.is_none() && !self.unicode && !self.key.is_empty() {
+            let k = &e.keystroke;
+            if k.key == "f" && (k.modifiers.control || k.modifiers.platform) {
+                self.finding = true;
+                cx.focus_view(&self.finder, w);
+                cx.notify();
+                cx.stop_propagation();
+                w.prevent_default();
+                return;
+            }
+            if self.finding
+                && (k.key == "escape"
+                    || (k.key == "enter"
+                        && self.finder.focus_handle(cx).is_focused(w)
+                        && self
+                            .finder
+                            .update(cx, |i, cx| i.marked_text_range(w, cx).is_none())))
+            {
+                if k.key == "escape" {
+                    self.close_find(w, cx);
+                    cx.focus_view(&self.input, w);
+                } else {
+                    self.step_find(Some(if k.modifiers.shift { -1 } else { 1 }), cx);
+                }
+                cx.notify();
+                cx.stop_propagation();
+                w.prevent_default();
+                return;
+            }
+        }
+        if self.settings.is_none()
+            && self.picker.is_none()
+            && !self.unicode
+            && self.input.focus_handle(cx).is_focused(w)
+            && e.keystroke.key == "enter"
+            && !self
+                .input
+                .update(cx, |i, cx| i.marked_text_range(w, cx).is_some())
+        {
+            if e.keystroke.modifiers.control
+                || e.keystroke.modifiers.platform
+                || e.keystroke.modifiers.shift
+            {
+                self.input.update(cx, |i, cx| i.insert("\n", w, cx));
+            } else {
+                self.send(w, cx);
+            }
+            cx.stop_propagation();
+            w.prevent_default();
+            return;
+        }
+        if Keystroke::parse(
+            &self
+                .net
+                .st
+                .config()
+                .close_hotkey
+                .replace('+', "-")
+                .to_lowercase(),
+        )
+        .ok()
+        .as_ref()
+            == Some(&e.keystroke)
+        {
+            self.desktop.close_handler()(w);
+            cx.stop_propagation();
+            return;
+        }
+        if self.settings.is_none()
+            && self.picker.is_none()
+            && !self.unicode
+            && !self.key.is_empty()
+            && self.key != BROADCAST
+            && self.input.focus_handle(cx).is_focused(w)
+            && e.keystroke.key == "v"
+            && (e.keystroke.modifiers.control || e.keystroke.modifiers.platform)
+        {
+            if let Ok(paths) = arboard::Clipboard::new().and_then(|mut clip| clip.get().file_list())
+            {
+                if !paths.is_empty() {
+                    self.add_paths(&paths, cx);
+                    cx.stop_propagation();
+                    w.prevent_default();
+                    return;
+                }
+            }
+            if let Some(item) = cx.read_from_clipboard() {
+                for ent in item.entries() {
+                    if let ClipboardEntry::Image(img) = ent {
+                        self.stage_image(self.key.clone(), img, false, cx);
+                        cx.stop_propagation();
+                        w.prevent_default();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    fn open_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let view =
+            cx.new(|cx| crate::settings::Settings::new(self.net.clone(), self.rt.clone(), w, cx));
+        cx.subscribe_in(&view, w, |s, _, _: &DismissEvent, w, cx| {
+            s.settings = None;
+            s.finder
+                .update(cx, |i, cx| i.set_placeholder(tr("在本会话中查找"), w, cx));
+            s.recipient_filter
+                .update(cx, |i, cx| i.set_placeholder(tr("查找联系人"), w, cx));
+            s.password
+                .update(cx, |i, cx| i.set_placeholder(tr("开封口令"), w, cx));
+            s.filter.update(cx, |i, cx| {
+                i.set_placeholder(tr("搜索联系人 / 聊天记录"), w, cx)
+            });
+            s.input.update(cx, |i, cx| {
+                i.set_placeholder(
+                    if s.key == BROADCAST {
+                        tr("发广播给全网…")
+                    } else {
+                        tr("输入消息…")
+                    },
+                    w,
+                    cx,
+                )
+            });
+            if s.key.is_empty() {
+                cx.focus_view(&s.filter, w)
+            } else {
+                cx.focus_view(&s.input, w)
+            }
+            s.refresh(w, cx);
+        })
+        .detach();
+        self.unicode = false;
+        self.settings = Some(view);
+        cx.notify();
+    }
+    fn search(&mut self, query: String, cx: &mut Context<Self>) {
+        self.search_epoch += 1;
+        let epoch = self.search_epoch;
+        self.hits.clear();
+        cx.notify();
+        if query.trim().is_empty() {
+            return;
+        }
+        let st = self.net.st.clone();
+        let rt = self.rt.clone();
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(180))
+                .await;
+            if weak
+                .read_with(cx, |s, _| s.search_epoch != epoch)
+                .unwrap_or(true)
+            {
+                return;
+            }
+            if let Ok(hits) = rt
+                .spawn_blocking(move || st.history.search_history(query.trim(), None, 100))
+                .await
+            {
+                weak.update(cx, |s, cx| {
+                    if s.search_epoch == epoch {
+                        s.hits = hits;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::{matches_visible, sealed};
+    #[test]
+    fn find_respects_envelopes_and_filenames() {
+        let re = regex::RegexBuilder::new("draft")
+            .case_insensitive(true)
+            .build()
+            .unwrap();
+        let mut m = serde_json::json!({"dir":"in","secret":true,"files":[{"name":"Draft.txt"}]});
+        assert!(!matches_visible(&m, &re));
+        m["unlocked"] = true.into();
+        assert!(matches_visible(&m, &re));
+        m["recalled"] = true.into();
+        assert!(!matches_visible(&m, &re));
+    }
+    use serde_json::json;
+    #[test]
+    fn envelope_visibility() {
+        assert!(sealed(&json!({"dir":"in","locked":true})));
+        assert!(sealed(&json!({"dir":"in","secret":true})));
+        assert!(!sealed(&json!({"dir":"out","secret":true})));
+        assert!(!sealed(&json!({"dir":"in","secret":true,"unlocked":true})));
+    }
+}

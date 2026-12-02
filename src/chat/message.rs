@@ -1,0 +1,826 @@
+use super::*;
+use crate::skin::{avatar, glyph, menu_action, Skin};
+use gpui_component::{
+    button::{Button, ButtonVariants},
+    h_flex,
+    menu::{ContextMenuExt, PopupMenu},
+    v_flex,
+};
+use std::path::{Path, PathBuf};
+
+pub(super) fn media(p: &Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "webm"
+        )
+    })
+}
+fn bytes(n: u64) -> String {
+    if n < 1024 {
+        format!("{n} B")
+    } else if n < 1048576 {
+        format!("{:.1} KB", n as f64 / 1024.)
+    } else {
+        format!("{:.1} MB", n as f64 / 1048576.)
+    }
+}
+pub(super) fn local_time(m: &Value) -> Option<chrono::DateTime<chrono::Local>> {
+    chrono::DateTime::from_timestamp(m["ts"].as_i64()?, 0).map(|t| t.with_timezone(&chrono::Local))
+}
+pub(super) fn day_label(date: chrono::NaiveDate) -> String {
+    use chrono::Datelike;
+    let today = chrono::Local::now().date_naive();
+    if today == date {
+        return tr("今天").into();
+    }
+    let fmt = match (crate::locale::english(), date.year() == today.year()) {
+        (true, true) => "%b %-d",
+        (true, false) => "%b %-d, %Y",
+        (false, true) => "%-m月%-d日",
+        (false, false) => "%Y年%-m月%-d日",
+    };
+    date.format(fmt).to_string()
+}
+fn split_delayed(text: &str) -> (&str, Option<&str>) {
+    static NOTE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\n?[ \t]*-{2,}[ \t]*\n?[ \t]*\(\s*IPMsg\s+Delayed\s+Send\s*:\s*([^)]*?)\s*\)\s*\z").unwrap()
+    });
+    match NOTE.captures(text) {
+        Some(c) => (
+            text[..c.get(0).unwrap().start()].trim_end(),
+            Some(c.get(1).unwrap().as_str()),
+        ),
+        None => (text, None),
+    }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn delayed_note_is_a_suffix() {
+        let s = "正文\n----\n(IPMsg Delayed Send: 08/22 15:02 )";
+        assert_eq!(super::split_delayed(s), ("正文", Some("08/22 15:02")));
+        assert_eq!(super::split_delayed(&format!("{s} more")).1, None);
+    }
+}
+fn quote(m: &Value) -> String {
+    let text = string(m, "text");
+    if m["kind"] == "file" {
+        let name = files(m)
+            .first()
+            .and_then(|f| f["name"].as_str())
+            .unwrap_or_default();
+        return format!(
+            "{} {}",
+            tr("[文件]"),
+            name.split_whitespace().collect::<Vec<_>>().join(" ")
+        )
+        .trim_end()
+        .to_string();
+    }
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = line.chars();
+    let mut preview = chars.by_ref().take(30).collect::<String>();
+    if chars.next().is_some() {
+        preview.push('…')
+    }
+    preview
+}
+fn files(m: &Value) -> &[Value] {
+    m["files"].as_array().map(Vec::as_slice).unwrap_or_default()
+}
+fn tail(out: bool, color: Hsla) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |b, _, w, _| {
+            let mut p = PathBuilder::fill();
+            if out {
+                p.move_to(b.origin);
+                p.line_to(b.bottom_left());
+                p.line_to(point(b.right(), b.center().y))
+            } else {
+                p.move_to(b.top_right());
+                p.line_to(b.bottom_right());
+                p.line_to(point(b.left(), b.center().y))
+            }
+            p.close();
+            if let Ok(path) = p.build() {
+                w.paint_path(path, color)
+            }
+        },
+    )
+    .absolute()
+    .top(px(11.))
+    .w(px(6.))
+    .h(px(12.))
+    .when(out, |d| d.right(px(-5.)))
+    .when(!out, |d| d.left(px(-5.)))
+}
+impl Chat {
+    fn marked(&self, text: &str, sk: Skin) -> StyledText {
+        let style = HighlightStyle {
+            background_color: Some(
+                if sk.text.l > 0.5 {
+                    rgb(0x8a6d1f)
+                } else {
+                    rgb(0xffe08a)
+                }
+                .into(),
+            ),
+            color: Some(sk.text),
+            ..Default::default()
+        };
+        StyledText::new(text.to_owned()).with_highlights(
+            self.pattern
+                .iter()
+                .flat_map(|r| r.find_iter(text))
+                .map(|m| (m.range(), style)),
+        )
+    }
+    fn download(&self, key: String, pkt: u32, f: Value, cx: &mut Context<Self>) {
+        let net = self.net.clone();
+        self.job(
+            async move {
+                net::download_file_task(
+                    &net,
+                    &key,
+                    pkt,
+                    number(&f, "id") as u32,
+                    &string(&f, "name"),
+                    &string(&f, "rid"),
+                    number(&f, "size"),
+                    f["dir_entry"] == true,
+                )
+                .await
+                .map(|_| ())
+            },
+            cx,
+        )
+    }
+    fn open_file(&mut self, p: PathBuf, cx: &mut Context<Self>) {
+        if media(&p)
+            && !p
+                .extension()
+                .unwrap_or_default()
+                .eq_ignore_ascii_case("webm")
+        {
+            if let Err(e) = crate::viewer::open(p, cx) {
+                self.error(e, cx)
+            }
+        } else {
+            cx.open_with_system(&p)
+        }
+    }
+    fn attachment(
+        &self,
+        m: &Value,
+        f: &Value,
+        j: usize,
+        pkt: u32,
+        sk: Skin,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let p = PathBuf::from(string(f, "path"));
+        let local = p.exists() && !p.as_os_str().is_empty();
+        let out = m["dir"] == "out";
+        let name = string(f, "name");
+        let progress = self
+            .progress
+            .get(&(self.key.clone(), pkt, number(f, "id") as u32));
+        if local && (out || f["state"] == "done") && media(&p) {
+            let full = p.clone();
+            return div()
+                .id(("preview", j))
+                .mt(px(6.))
+                .max_w(px(266.))
+                .rounded(px(6.))
+                .when(
+                    !p.starts_with(crate::emoji::emoji_dir(&self.net.st.data_dir)),
+                    |d| d.bg(sk.card).p(px(3.)),
+                )
+                .cursor_pointer()
+                .child(
+                    crate::media::thumbnail(p)
+                        .id(("image", j))
+                        .rounded(px(4.))
+                        .max_w(px(260.))
+                        .max_h(px(200.))
+                        .object_fit(ObjectFit::Contain),
+                )
+                .on_click(cx.listener(move |s, _, _, cx| s.open_file(full.clone(), cx)))
+                .into_any_element();
+        }
+        let is_dir = f["dir_entry"] == true;
+        let state = f["state"].as_str().unwrap_or_default();
+        let key = self.key.clone();
+        let action = |label: &'static str| {
+            div()
+                .id((label, j))
+                .text_color(sk.link)
+                .cursor_pointer()
+                .hover(|d| d.underline())
+                .child(tr(label))
+        };
+        let mut sub = h_flex()
+            .flex_wrap()
+            .gap(px(8.))
+            .mt(px(2.))
+            .text_size(px(11.5))
+            .line_height(px(17.8))
+            .text_color(sk.sub);
+        if state == "imported" {
+            sub = sub.child(div().text_color(sk.weak).child(tr("历史附件 · 仅文件名")));
+        } else {
+            if !is_dir {
+                sub = sub.child(bytes(number(f, "size")));
+            }
+            if let Some(&(done, total)) = progress {
+                sub = sub.child(if total == 0 {
+                    bytes(done)
+                } else {
+                    format!("{}%", (done as f64 * 100. / total as f64).min(100.).round())
+                });
+                if total > 0 {
+                    sub = sub.child(
+                        div().w(px(90.)).h(px(4.)).rounded_full().bg(sk.line).child(
+                            div()
+                                .h_full()
+                                .w(relative((done as f32 / total as f32).min(1.)))
+                                .bg(sk.green),
+                        ),
+                    );
+                }
+            } else {
+                let status = if out {
+                    Some(if m["queued"] == true {
+                        ("离线留言 · 对方上线后自动投递", sk.weak)
+                    } else {
+                        ("已发送", sk.green)
+                    })
+                } else {
+                    match state {
+                        "failed" => Some(("失败", sk.red)),
+                        "done" if !local => Some(("本地文件已删除", sk.red)),
+                        "done" => Some((
+                            if f["enc"] == true {
+                                "解密完成"
+                            } else if is_dir {
+                                "文件夹已保存"
+                            } else {
+                                "已保存"
+                            },
+                            sk.green,
+                        )),
+                        _ => None,
+                    }
+                };
+                if let Some((label, color)) = status {
+                    sub = sub.child(div().text_color(color).child(tr(label)));
+                }
+                if local && (out || matches!(state, "failed" | "done")) {
+                    if !out {
+                        let p = p.clone();
+                        sub =
+                            sub.child(action("打开").on_click(
+                                cx.listener(move |s, _, _, cx| s.open_file(p.clone(), cx)),
+                            ));
+                    }
+                    sub = sub
+                        .child(action("所在文件夹").on_click(move |_, _, cx| cx.reveal_path(&p)));
+                }
+                if !out && matches!(state, "failed" | "done" | "pending") {
+                    let f = f.clone();
+                    sub = sub.child(
+                        action(match state {
+                            "failed" => "重试",
+                            "done" => "重新下载",
+                            _ => "下载",
+                        })
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.download(key.clone(), pkt, f.clone(), cx)
+                        })),
+                    );
+                }
+            }
+        }
+        h_flex()
+            .gap(px(8.))
+            .mt(px(
+                if j == 0 && m["text"].as_str().is_some_and(|s| !s.is_empty()) {
+                    8.
+                } else {
+                    6.
+                },
+            ))
+            .min_w(px(210.))
+            .max_w_full()
+            .px(px(10.))
+            .py(px(7.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(sk.line)
+            .bg(if sk.text.l > 0.5 {
+                rgba(0x1e1e1edb)
+            } else {
+                rgba(0xffffffd1)
+            })
+            .child(glyph(if is_dir { "folder" } else { "file" }, 26.).text_color(sk.sub))
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .max_w(px(220.))
+                            .truncate()
+                            .text_size(px(13.))
+                            .line_height(px(20.15))
+                            .child(self.marked(&name, sk)),
+                    )
+                    .child(sub),
+            )
+            .into_any_element()
+    }
+    fn file_menu(
+        menu: PopupMenu,
+        view: WeakEntity<Self>,
+        key: String,
+        pkt: u32,
+        f: Value,
+        out: bool,
+    ) -> PopupMenu {
+        let p = PathBuf::from(string(&f, "path"));
+        let mut menu = menu;
+        if !p.as_os_str().is_empty() && p.exists() {
+            let a = p.clone();
+            menu = menu.item(menu_action("打开", view.clone(), move |s, _, cx| {
+                s.open_file(a.clone(), cx)
+            }));
+            let a = p.clone();
+            menu = menu.item(menu_action(
+                "所在文件夹",
+                view.clone(),
+                move |_, _, cx| cx.reveal_path(&a),
+            ));
+            if p.is_file() {
+                let a = p.clone();
+                menu = menu.item(menu_action(
+                    "另存附件",
+                    view.clone(),
+                    move |s, _, cx| {
+                        let a = a.clone();
+                        s.job(
+                            async move {
+                                let Some(dest) = rfd::AsyncFileDialog::new()
+                                    .set_file_name(
+                                        a.file_name().unwrap_or_default().to_string_lossy(),
+                                    )
+                                    .save_file()
+                                    .await
+                                else {
+                                    return Ok(());
+                                };
+                                if a.canonicalize().ok() != dest.path().canonicalize().ok() {
+                                    tokio::fs::copy(a, dest.path())
+                                        .await
+                                        .map_err(|e| e.to_string())?;
+                                }
+                                Ok(())
+                            },
+                            cx,
+                        )
+                    },
+                ));
+            }
+            if media(&p) {
+                menu = menu.item(menu_action(
+                    "保存为表情",
+                    view.clone(),
+                    move |s, _, cx| {
+                        let path = p.to_string_lossy().into_owned();
+                        let st = s.net.st.clone();
+                        s.job(
+                            async move {
+                                let r = crate::emoji::import_emoji(vec![path], &st).await?;
+                                if let Some(reason) = r["skipped"][0]["reason"].as_str() {
+                                    return Err(reason.into());
+                                }
+                                Ok(())
+                            },
+                            cx,
+                        )
+                    },
+                ));
+            }
+        }
+        if !out && f["state"] != "imported" {
+            menu = menu.item(menu_action("重新下载", view, move |s, _, cx| {
+                s.download(key.clone(), pkt, f.clone(), cx)
+            }));
+        }
+        menu
+    }
+    pub(super) fn row(
+        &self,
+        ix: usize,
+        m: &Value,
+        sk: Skin,
+        max_width: Pixels,
+        cx: &Context<Self>,
+    ) -> Div {
+        let out = m["dir"] == "out";
+        let pkt = number(m, "pkt") as u32;
+        let key = self.key.clone();
+        let secret = sealed(m);
+        let picked = self.selecting && self.merged.contains(&(out, pkt));
+        let (body, delayed) = split_delayed(if secret {
+            ""
+        } else {
+            m["text"].as_str().unwrap_or("")
+        });
+        if m["recalled"] == true {
+            let body = string(m, "text");
+            return h_flex()
+                .justify_center()
+                .gap(px(5.))
+                .mt(px(10.))
+                .mb(px(14.))
+                .text_size(px(12.))
+                .text_color(sk.sub)
+                .child(tr(if out {
+                    "你撤回了一条消息"
+                } else {
+                    "对方撤回了一条消息"
+                }))
+                .when(out && m["kind"] == "text", |d| {
+                    d.child(
+                        Button::new(("reedit", ix))
+                            .ghost()
+                            .compact()
+                            .text_color(sk.link)
+                            .label(tr("重新编辑"))
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.drafts.entry(s.key.clone()).or_default().reply = None;
+                                s.input.update(cx, |i, cx| i.set_value(body.clone(), w, cx));
+                                cx.focus_view(&s.input, w);
+                                cx.notify();
+                            })),
+                    )
+                });
+        }
+        let name = if out {
+            self.net.st.config().nickname
+        } else {
+            m["peer"]["nickname"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .or(m["peer"]["user"].as_str())
+                .unwrap_or(&key)
+                .into()
+        };
+        let seed = if out {
+            "self"
+        } else if key == BROADCAST {
+            m["peer"]["ip"]
+                .as_str()
+                .filter(|ip| !ip.is_empty())
+                .or(m["peer"]["key"].as_str())
+                .unwrap_or("broadcast")
+        } else {
+            &key
+        };
+        let color = if out { sk.own } else { sk.peer };
+        let mut bubble = v_flex()
+            .relative()
+            .max_w(max_width)
+            .rounded(px(6.))
+            .px(px(11.))
+            .py(px(8.))
+            .bg(color)
+            .shadow(vec![BoxShadow {
+                color: sk.tint,
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(1.),
+                spread_radius: px(0.),
+            }])
+            .text_size(px(14.))
+            .line_height(px(21.7))
+            .text_color(if out { sk.own_text } else { sk.text })
+            .when(self.highlighted == Some((out, pkt)), |d| {
+                d.border_1().border_color(sk.green)
+            })
+            .when(self.selecting && !secret, |d| {
+                d.mt(px(18.)).child(
+                    h_flex()
+                        .absolute()
+                        .top(px(-18.))
+                        .left_0()
+                        .right_0()
+                        .h(px(18.))
+                        .justify_center()
+                        .child(
+                            h_flex()
+                                .size(px(18.))
+                                .rounded_full()
+                                .justify_center()
+                                .border_1()
+                                .border_color(if picked { sk.green } else { sk.border })
+                                .when(picked, |d| {
+                                    d.bg(sk.green)
+                                        .text_color(white())
+                                        .text_size(px(12.))
+                                        .child("✓")
+                                }),
+                        ),
+                )
+            })
+            .when(picked, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(6.))
+                        .border_2()
+                        .border_color(sk.green),
+                )
+            })
+            .child(tail(out, color));
+        if secret {
+            let locked = m["locked"] == true;
+            bubble = bubble.child(
+                h_flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .child("🔒")
+                    .child(tr(if locked {
+                        "密码保护的消息"
+                    } else {
+                        "封书：对方发来的保密消息"
+                    }))
+                    .child(
+                        div()
+                            .id(("unlock", ix))
+                            .cursor_pointer()
+                            .text_color(sk.link)
+                            .child(tr("打开（开封）"))
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                if locked {
+                                    s.unlock_pkt = Some(pkt);
+                                    cx.focus_view(&s.password, w);
+                                    cx.notify();
+                                } else {
+                                    let (n, k) = (s.net.clone(), s.key.clone());
+                                    s.job(
+                                        async move { net::unlock_message(&n, &k, pkt, None).await },
+                                        cx,
+                                    );
+                                }
+                            })),
+                    ),
+            );
+        } else {
+            if m["key_rotated"] == true {
+                let last = self.messages[..ix]
+                    .iter()
+                    .rev()
+                    .find(|v| {
+                        v["dir"] == "out"
+                            && v["recalled"] != true
+                            && v["text"].as_str().is_some_and(|t| !t.is_empty())
+                    })
+                    .cloned();
+                bubble = bubble
+                    .child(tr("对方密钥已变更，请核对密钥指纹"))
+                    .when_some(last, |b, prev| {
+                        b.child(
+                            Button::new(("resend", ix))
+                                .ghost()
+                                .compact()
+                                .text_color(sk.link)
+                                .label(tr("重发"))
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    let net = s.net.clone();
+                                    let k = s.key.clone();
+                                    let text = string(&prev, "text");
+                                    let opts = net::MsgSendOpts {
+                                        secret: prev["secret"] == true,
+                                        password: prev["locked"] == true,
+                                        clip_pos: None,
+                                    };
+                                    s.job(
+                                        async move {
+                                            net::send_message_multi_opts(
+                                                &net,
+                                                &k,
+                                                &text,
+                                                vec![],
+                                                opts,
+                                            )
+                                            .await
+                                            .map(|_| ())
+                                        },
+                                        cx,
+                                    );
+                                })),
+                        )
+                    });
+            } else if !body.is_empty() {
+                bubble = bubble.child(div().child(self.marked(body, sk)));
+            }
+            for (j, f) in files(m).iter().enumerate() {
+                bubble = bubble.child(self.attachment(m, f, j, pkt, sk, cx));
+            }
+        }
+        let mut col = v_flex()
+            .min_w_0()
+            .w(max_width)
+            .when(out, |d| d.items_end())
+            .when(!out, |d| d.items_start());
+        if key == BROADCAST && !out {
+            col = col.child(
+                h_flex()
+                    .gap(px(6.))
+                    .mb(px(2.))
+                    .text_size(px(12.))
+                    .child(name.clone())
+                    .child(div().text_color(sk.weak).child(string(&m["peer"], "ip"))),
+            )
+        }
+        if secret || self.selecting {
+            col = col.child(bubble)
+        } else {
+            let items = files(m).to_vec();
+            let text = string(m, "text");
+            let reply = (
+                if out {
+                    tr("我").to_string()
+                } else {
+                    name.clone()
+                },
+                quote(m),
+            );
+            let view = cx.weak_entity();
+            let k = key.clone();
+            col = col.child(bubble.context_menu(move |menu, w, cx| {
+                let mut menu = menu.min_w(px(94.));
+                let copy = if text.is_empty() {
+                    items
+                        .iter()
+                        .map(|f| string(f, "name"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                } else {
+                    text.clone()
+                };
+                if !copy.is_empty() {
+                    menu = menu.item(menu_action("复制", view.clone(), move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+                    }));
+                }
+                if !reply.1.is_empty() {
+                    let reply = reply.clone();
+                    menu = menu.item(menu_action("回复", view.clone(), move |s, w, cx| {
+                        s.drafts.entry(s.key.clone()).or_default().reply = Some(reply.clone());
+                        cx.focus_view(&s.input, w);
+                        cx.notify();
+                    }));
+                }
+                let d = Draft {
+                    text: text.clone(),
+                    paths: items.iter().map(|f| string(f, "path")).collect(),
+                    ..Default::default()
+                };
+                menu = menu.item(menu_action("转发", view.clone(), move |s, w, cx| {
+                    if d.paths.iter().any(|p| !Path::new(p).exists()) {
+                        s.error(tr("转发前请先下载附件").into(), cx);
+                        return;
+                    }
+                    s.picker = Some(Recipients {
+                        draft: d.clone(),
+                        keys: vec![],
+                        forward: true,
+                    });
+                    s.recipient_filter
+                        .update(cx, |i, cx| i.set_value("", w, cx));
+                    w.focus(&s.picker_focus);
+                    cx.notify();
+                }));
+                if out && k != BROADCAST {
+                    let k = k.clone();
+                    menu = menu.item(menu_action("撤回", view.clone(), move |s, _, cx| {
+                        let n = s.net.clone();
+                        let k = k.clone();
+                        s.job(async move { net::recall_message(&n, &k, pkt).await }, cx)
+                    }));
+                }
+                menu = menu.item(menu_action("多选", view.clone(), move |s, _, cx| {
+                    s.selecting = true;
+                    s.merged.insert((out, pkt));
+                    cx.notify();
+                }));
+                for f in &items {
+                    let f = f.clone();
+                    if items.len() == 1 {
+                        menu =
+                            Self::file_menu(menu.separator(), view.clone(), k.clone(), pkt, f, out)
+                    } else {
+                        let view = view.clone();
+                        let k = k.clone();
+                        menu = menu.submenu(string(&f, "name"), w, cx, move |sub, _, _| {
+                            Self::file_menu(sub, view.clone(), k.clone(), pkt, f.clone(), out)
+                        });
+                    }
+                }
+                menu
+            }));
+        }
+        let note = delayed
+            .map(|time| {
+                format!(
+                    "{} {}",
+                    tr("离线留言 · 原发送时间"),
+                    if time.is_empty() { tr("未知") } else { time }
+                )
+            })
+            .or_else(|| {
+                (out && m["queued"] == true).then(|| tr("离线留言 · 对方上线后自动投递").to_owned())
+            });
+        if let Some(note) = note {
+            col = col.child(
+                div()
+                    .mt(px(3.))
+                    .text_size(px(11.))
+                    .line_height(px(16.))
+                    .text_color(sk.sub)
+                    .child(note),
+            );
+        }
+        let stamp = local_time(m)
+            .map(|t| t.format("%H:%M").to_string())
+            .unwrap_or_default();
+        let mut meta = h_flex()
+            .gap(px(5.))
+            .mt(px(3.))
+            .text_size(px(10.5))
+            .line_height(px(12.))
+            .text_color(sk.sub);
+        if m["secret"] == true || m["locked"] == true {
+            meta = meta.child(
+                div()
+                    .text_color(sk.green)
+                    .child(format!("🔒 {}", tr("封书"))),
+            );
+        }
+        if out && key != BROADCAST && m["rcpt"] == true && m["queued"] != true {
+            let (v, c) = if m["read"] == true {
+                ("已读", sk.green)
+            } else if m["delivered"] == true {
+                ("已送达", sk.green.opacity(0.65))
+            } else {
+                ("未读", sk.weak)
+            };
+            meta = meta.child(div().text_color(c).child(tr(v)));
+        }
+        meta = meta.child(stamp).when(m["enc"] == true, |d| {
+            d.child(glyph("lock-small", 10.))
+                .when(m["sig_ok"] == false, |d| {
+                    d.child(div().text_color(sk.red).child("⚠"))
+                })
+        });
+        h_flex()
+            .relative()
+            .items_start()
+            .gap(px(10.))
+            .mb(px(4.))
+            .when(
+                ix > 0 && key != BROADCAST && {
+                    let prev = &self.messages[ix - 1];
+                    prev["dir"] == m["dir"]
+                        && prev["kind"] == m["kind"]
+                        && number(m, "ts").saturating_sub(number(prev, "ts")) < 180
+                        && local_time(prev).map(|t| t.date_naive())
+                            == local_time(m).map(|t| t.date_naive())
+                },
+                |r| r.mt(px(-2.)),
+            )
+            .when(out, |d| d.flex_row_reverse())
+            .child(avatar(&name, seed, 34.).mt(px(2.)))
+            .child(div().id(("bubble", ix)).min_w_0().child(col.child(meta)))
+            .when(self.selecting && !secret, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .id(("select-message", ix))
+                        .occlude()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            if !s.merged.remove(&(out, pkt)) {
+                                s.merged.insert((out, pkt));
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
+    }
+}

@@ -1,157 +1,78 @@
-name: 构建与发布
-
-# 打 v* 标签自动出包并发 Release；也可以在 Actions 页面手动触发只产出构建物
+name: Native desktop release
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
-
 permissions:
   contents: write
 
 jobs:
-  # ---------- Linux：deb / rpm / AppImage（Tauri 自带打包器） ----------
-  linux:
-    runs-on: ubuntu-22.04
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-22.04, formats: 'deb,appimage'}
+          - {os: windows-latest, formats: 'wix,nsis'}
+          - {os: macos-latest, formats: dmg}
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: 安装系统依赖
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev \
-            libayatana-appindicator3-dev libxdo-dev \
-            build-essential curl wget file patchelf
-
-      - uses: pnpm/action-setup@v4
-        with: { version: 10 }
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with: { workspaces: src-tauri }
-
-      - run: pnpm install --frozen-lockfile
-
-      # 先跑测试再打包：自检覆盖协议栈收发全链路
-      - name: 测试
-        run: |
-          pnpm test
-          cd src-tauri && cargo test --locked
-
-      - name: 打包 deb / rpm / AppImage
-        run: pnpm exec tauri build --bundles deb,rpm,appimage
-
-      - name: 收集产物
+            libxcb1-dev libxkbcommon-x11-dev libxkbcommon-dev libvulkan-dev \
+            libfontconfig-dev libclang-dev cmake libfuse2 alien patchelf \
+            squashfs-tools
+      - if: runner.os == 'macOS'
+        run: xcrun -f metal || xcodebuild -downloadComponent MetalToolchain
+      - run: cargo build --release --locked
+      - run: cargo test --release --locked
+      - shell: bash
+        run: ./target/release/open-ipmsg --selftest
+      - run: cargo install cargo-packager --locked --version 0.11.8
+      - shell: bash
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
         run: |
           mkdir -p out
-          cp src-tauri/target/release/bundle/deb/*.deb out/ 2>/dev/null || true
-          cp src-tauri/target/release/bundle/rpm/*.rpm out/ 2>/dev/null || true
-          cp src-tauri/target/release/bundle/appimage/*.AppImage out/ 2>/dev/null || true
-          ls -la out
-
+          cargo packager --release --formats "${{ matrix.formats }}" \
+            --out-dir out
+      - if: runner.os == 'Linux'
+        working-directory: out
+        run: sudo alien --to-rpm --keep-version ./*.deb
       - uses: actions/upload-artifact@v4
         with:
-          name: linux-bundles
-          path: out/*
+          name: ${{ runner.os }}-installers
+          if-no-files-found: error
+          path: |
+            out/*.deb
+            out/*.rpm
+            out/*.AppImage
+            out/*.msi
+            out/*.exe
+            out/*.dmg
 
-  # ---------- Arch Linux：.pkg.tar.zst（Tauri 打包器不支持，用自带脚本） ----------
   arch:
     runs-on: ubuntu-latest
     container: archlinux:base-devel
     steps:
-      - name: 安装依赖
-        run: |
-          pacman -Syu --noconfirm --needed \
-            git sudo python nodejs pnpm rust \
-            webkit2gtk-4.1 gtk3 librsvg libayatana-appindicator
-
+      - run: |
+          pacman -Syu --noconfirm --needed git sudo rust clang cmake libxcb \
+            libxkbcommon-x11 vulkan-headers fontconfig
       - uses: actions/checkout@v4
-
-      - name: 构建前端与二进制
-        run: |
-          pnpm install --frozen-lockfile
-          # 必须走 tauri CLI：只有它会带上 tauri/custom-protocol（CLI 内部先跑
-          # beforeBuildCommand 生成 dist/，再编译）。裸 cargo build --release 编出来的
-          # 是 dev 模式二进制：不内嵌前端资源，运行时去加载 devUrl http://localhost:1420，
-          # 装到没有 dev server 的机器上就是白屏（v0.1.4 的 Arch 包就是这样坏的）。
-          pnpm exec tauri build --no-bundle
-
-      - name: 测试
-        run: |
-          pnpm test
-          # 用子 shell 进 src-tauri 跑 cargo 测试，避免 cd 影响后续命令的工作目录
-          (cd src-tauri && cargo test --release --locked)
-          ./src-tauri/target/release/open-ipmsg --selftest
-
-      # 脚本会自行降权到普通用户（makepkg 拒绝以 root 运行）
-      - name: 打 Arch 包
-        run: ./scripts/build-arch.sh
-
+      - run: cargo build --release --locked
+      - run: ./scripts/build-arch.sh
       - uses: actions/upload-artifact@v4
         with:
           name: arch-package
-          path: dist-packages/*.pkg.tar.*
+          path: dist-packages/*.pkg.tar.zst
 
-  # ---------- Windows：MSI / NSIS（tauri-bundler 的 MSI 目标只支持 Windows 宿主，必须用 windows runner） ----------
-  windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v4
-        with: { version: 10 }
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with: { workspaces: src-tauri }
-
-      - run: pnpm install --frozen-lockfile
-
-      # selftest 与测试都要跑在 release 二进制上（与 arch job 顺序一致）：
-      # 先构建出二进制，再 pnpm 测试 / cargo 测试 / selftest。
-      # 构建同样走 tauri CLI：这样 selftest 跑的就是最终进安装包的那一份
-      # （裸 cargo build --release 是 dev 模式二进制，不内嵌前端；见 arch job 的说明），
-      # 且下一步 tauri build --bundles 因特性一致可直接复用，不会重复编译。
-      # 统一 shell: bash（Windows runner 自带 Git Bash），避免 cmd 的 %ErrorLevel% 语义差异
-      - name: 构建 release 二进制
-        shell: bash
-        run: |
-          pnpm exec tauri build --no-bundle
-
-      - name: 测试
-        shell: bash
-        run: |
-          pnpm test
-          cargo test --manifest-path src-tauri/Cargo.toml --locked
-          ./src-tauri/target/release/open-ipmsg.exe --selftest
-
-      - name: 打包 MSI / NSIS
-        shell: bash
-        run: pnpm exec tauri build --bundles msi,nsis
-
-      - name: 收集产物
-        shell: bash
-        run: |
-          mkdir -p out
-          cp src-tauri/target/release/bundle/msi/*.msi out/ 2>/dev/null || true
-          cp src-tauri/target/release/bundle/nsis/*.exe out/ 2>/dev/null || true
-          ls -la out
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows-installers
-          path: out/*
-
-  # ---------- 打标签时汇总为一个 Release ----------
   release:
-    needs: [linux, arch, windows]
+    needs: [desktop, arch]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:

@@ -10,14 +10,14 @@
 透明帧要真正透明依赖 Windows 图标带真 alpha 通道：tray-icon 已 vendor 修复为
 CreateIconIndirect + DIB section（见 Cargo.toml 的 patch 注释与 vendor/tray-icon）。
 
-输出到 src-tauri/icons/: 32x32.png / 128x128.png / 128x128@2x.png / icon.png(512)
+输出到 icons/: 32x32.png / 128x128.png / 128x128@2x.png / icon.png(512)
             icon.ico / tray.png / tray_blank.png
 """
 import struct
 import zlib
 from pathlib import Path
 
-OUT = Path(__file__).resolve().parent.parent / "src-tauri" / "icons"
+OUT = Path(__file__).resolve().parent.parent / "icons"
 
 # ---- 基础 PNG 编码 ----
 

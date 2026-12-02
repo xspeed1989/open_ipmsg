@@ -1,0 +1,84 @@
+[package]
+name = "open-ipmsg-native"
+version = "0.1.26"
+edition = "2021"
+publish = false
+authors = ["Open IPMsg contributors"]
+description = "Native LAN messenger for the IP Messenger protocol"
+
+[package.metadata.packager]
+product-name = "OpenIPMsg"
+identifier = "io.github.open-ipmsg.app"
+icons = ["icons/32x32.png", "icons/128x128.png", "icons/icon.png", "icons/icon.ico"]
+
+[package.metadata.packager.deb]
+package-name = "open-ipmsg"
+desktop-template = "packaging/linux/io.github.open-ipmsg.app.desktop"
+depends = ["libxcb1", "libxkbcommon0", "libxkbcommon-x11-0", "libvulkan1"]
+
+[[bin]]
+name = "open-ipmsg"
+path = "src/main.rs"
+
+[features]
+net_debug = []
+
+[dependencies]
+gpui = "0.2.2"
+gpui-component = "=0.5.1"
+gpui-component-assets = "=0.5.1"
+rust-embed = "8"
+chrono = "0.4"
+regex = "1"
+icu_collator = "2.4"
+icu_locale_core = "2.4"
+async-channel = "2"
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+tiny-skia = "0.11"
+cosmic-text = "0.14"
+image = { version = "0.25", default-features = false, features = ["png"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+url = "2"
+rfd = "0.16"
+global-hotkey = "0.8"
+notify-rust = "4.19"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "6"
+base64 = "0.22"
+socket2 = { version = "0.5", features = ["all"] }
+# gpui 0.2 的 xattr 0.2.3 仍使用 Linux ENOATTR。
+libc = "=0.2.189"
+rusqlite = { version = "0.32", features = ["bundled"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "fs", "io-util"] }
+encoding_rs = "0.8"
+local-ip-address = "0.6"
+hostname = "0.4"
+rsa = "0.9"
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+ctr = "0.9"
+blowfish = "0.9"
+sha1 = { version = "0.10", features = ["oid"] }
+sha2 = { version = "0.10", features = ["oid"] }
+rand = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_Registry", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os="linux")'.dependencies]
+ksni = { version = "0.3.6", default-features = false, features = ["async-io"] }
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
+[target.'cfg(target_os="macos")'.dependencies]
+core-graphics = "0.24"
+
+[target.'cfg(any(windows,target_os="macos"))'.dependencies]
+tray-icon = "0.25"
+
+[patch.crates-io]
+# 0.2.2 has minimize, but cannot withdraw/remap a tray window on Wayland.
+gpui = { path = "vendor/gpui" }
+
+[profile.dev]
+debug = 0
