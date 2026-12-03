@@ -14,8 +14,10 @@ use gpui_component::{
     Disableable, Root,
 };
 use std::{
+    cell::RefCell,
     io::{self, Write},
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -26,76 +28,169 @@ use tiny_skia::{IntRect, Pixmap};
 use tokio::runtime::Handle;
 
 static BUSY: AtomicBool = AtomicBool::new(false);
-struct Session;
+#[derive(Default)]
+struct Session(RefCell<Vec<AnyWindowHandle>>);
+impl Session {
+    fn close(&self, w: &mut Window, cx: &mut App) {
+        let others = self.0.take();
+        let current = w.window_handle();
+        w.remove_window();
+        cx.defer(move |cx| {
+            for window in others.into_iter().filter(|h| *h != current) {
+                let _ = window.update(cx, |_, w, _| w.remove_window());
+            }
+        });
+    }
+}
 impl Drop for Session {
     fn drop(&mut self) {
         BUSY.store(false, Ordering::Release);
     }
 }
+fn capture_target(key: String, visible: bool) -> Option<String> {
+    (visible && !key.is_empty() && key != BROADCAST_SESSION_KEY).then_some(key)
+}
+
 pub fn start(owner: WeakEntity<Chat>, key: String, rt: Handle, w: &mut Window, cx: &mut App) {
     if BUSY.swap(true, Ordering::AcqRel) {
         return;
     }
-    let session = Session;
-    w.minimize_window();
+    // Snapshot before the screenshot overlay takes focus.
+    let target = capture_target(key, w.is_window_visible());
+    let session = Rc::new(Session::default());
+    let mut displays = cx.displays();
+    #[cfg(target_os = "linux")]
+    let wayland = gpui::guess_compositor() == "Wayland";
+    #[cfg(not(target_os = "linux"))]
+    let wayland = false;
+    if let Some(focused) = w.display(cx) {
+        displays.sort_by_key(|d| d.id() == focused.id());
+    }
     let task = rt.spawn_blocking(|| {
-        std::thread::sleep(Duration::from_millis(300));
         let c = capture::capture_png(Duration::from_secs(15)).map_err(|e| e.message())?;
-        let p = Pixmap::decode_png(&c.png).map_err(|e| e.to_string())?;
-        debug_assert_eq!((p.width(), p.height()), (c.width, c.height));
-        Ok::<_, String>(Raster::new(p))
+        Pixmap::decode_png(&c.png).map_err(|e| e.to_string())
     });
     w.spawn(cx, async move |cx| {
         let result = task.await.map_err(|e| e.to_string()).and_then(|p| p);
-        let _ = cx.update(|w, cx| {
-            w.activate_window();
-            let report = owner.clone();
-            let res = result.and_then(|raster| {
-                let display = w.display(cx);
-                cx.open_window(
-                    WindowOptions {
-                        window_bounds: display
-                            .as_ref()
-                            .map(|d| WindowBounds::Fullscreen(d.bounds())),
-                        display_id: display.map(|d| d.id()),
-                        window_decorations: Some(WindowDecorations::Client),
-                        titlebar: None,
-                        ..Default::default()
-                    },
-                    move |w, cx| {
-                        let editor = cx.new(|cx| {
-                            let focus = cx.focus_handle();
-                            focus.focus(w);
-                            Crop {
-                                _session: session,
-                                raster,
-                                owner,
-                                key,
-                                focus,
-                                sel: None,
-                                drag: None,
-                                brush: Default::default(),
-                                points: vec![],
-                                patch: None,
-                                text_at: None,
-                                text: cx
-                                    .new(|cx| InputState::new(w, cx).placeholder(tr("标注文字"))),
-                                status: String::new(),
-                                saved: None,
+        let _ = cx.update(|_, cx| {
+            let res = result.and_then(|pixels| {
+                let desktop = displays.iter().map(|d| d.bounds()).reduce(|a, b| {
+                    Bounds::from_corners(
+                        point(a.left().min(b.left()), a.top().min(b.top())),
+                        point(a.right().max(b.right()), a.bottom().max(b.bottom())),
+                    )
+                });
+                let mut overlays = Vec::new();
+                if let Some(desktop) = desktop.filter(|_| wayland && displays.len() > 1) {
+                    for d in &displays {
+                        let slice =
+                            monitor_slice(d.bounds(), desktop, pixels.width(), pixels.height())
+                                .and_then(|r| pixels.clone_rect(r))
+                                .ok_or_else(|| tr("无有效选区").to_string())?;
+                        overlays.push((
+                            Some(WindowBounds::Fullscreen(d.bounds())),
+                            Some(d.id()),
+                            slice,
+                        ));
+                    }
+                } else {
+                    let bounds = desktop.map(|b| {
+                        if wayland || displays.len() == 1 {
+                            WindowBounds::Fullscreen(b)
+                        } else {
+                            WindowBounds::Windowed(b)
+                        }
+                    });
+                    overlays.push((bounds, displays.last().map(|d| d.id()), pixels));
+                }
+                for (window_bounds, display_id, pixels) in overlays {
+                    let (session, owner, target) = (session.clone(), owner.clone(), target.clone());
+                    let windows = session.clone();
+                    let result = cx.open_window(
+                        WindowOptions {
+                            window_bounds,
+                            display_id,
+                            kind: if wayland {
+                                WindowKind::Floating
+                            } else {
+                                WindowKind::Normal
+                            },
+                            is_resizable: !wayland,
+                            window_decorations: Some(WindowDecorations::Client),
+                            titlebar: None,
+                            ..Default::default()
+                        },
+                        move |w, cx| {
+                            let on_close = session.clone();
+                            w.on_window_should_close(cx, move |w, cx| {
+                                on_close.close(w, cx);
+                                false
+                            });
+                            let editor = cx.new(|cx| {
+                                let focus = cx.focus_handle();
+                                focus.focus(w);
+                                Crop {
+                                    session,
+                                    raster: Raster::new(pixels),
+                                    owner,
+                                    target,
+                                    focus,
+                                    sel: None,
+                                    drag: None,
+                                    brush: Default::default(),
+                                    points: vec![],
+                                    patch: None,
+                                    text_at: None,
+                                    text: cx.new(|cx| {
+                                        InputState::new(w, cx).placeholder(tr("标注文字"))
+                                    }),
+                                    status: String::new(),
+                                    saved: None,
+                                }
+                            });
+                            cx.new(|cx| Root::new(editor, w, cx))
+                        },
+                    );
+                    match result {
+                        Ok(handle) => windows.0.borrow_mut().push(handle.into()),
+                        Err(e) => {
+                            for window in windows.0.take() {
+                                let _ = window.update(cx, |_, w, _| w.remove_window());
                             }
-                        });
-                        cx.new(|cx| Root::new(editor, w, cx))
-                    },
-                )
-                .map(|_| ())
-                .map_err(|e| e.to_string())
+                            return Err(e.to_string());
+                        }
+                    }
+                }
+                Ok(())
             });
             if let Err(e) = res {
-                report.update(cx, |s, cx| s.error(e, cx)).ok();
+                owner.update(cx, |s, cx| s.error(e, cx)).ok();
             }
         });
     })
     .detach();
+}
+
+fn monitor_slice(
+    mon: Bounds<Pixels>,
+    desktop: Bounds<Pixels>,
+    width: u32,
+    height: u32,
+) -> Option<IntRect> {
+    let x = |p| {
+        (f32::from(p - desktop.left()) * width as f32 / f32::from(desktop.size.width)).round()
+            as i32
+    };
+    let y = |p| {
+        (f32::from(p - desktop.top()) * height as f32 / f32::from(desktop.size.height)).round()
+            as i32
+    };
+    IntRect::from_ltrb(
+        x(mon.left()).max(0),
+        y(mon.top()).max(0),
+        x(mon.right()).min(width as i32),
+        y(mon.bottom()).min(height as i32),
+    )
 }
 #[derive(Clone, Copy)]
 enum Drag {
@@ -105,10 +200,10 @@ enum Drag {
     Draw,
 }
 struct Crop {
-    _session: Session,
+    session: Rc<Session>,
     raster: Raster,
     owner: WeakEntity<Chat>,
-    key: String,
+    target: Option<String>,
     focus: FocusHandle,
     sel: Option<Bounds<Pixels>>,
     drag: Option<Drag>,
@@ -359,8 +454,8 @@ impl Crop {
                 .ok_or_else(|| tr("无有效选区").to_string())?
                 .encode_png()
                 .map_err(|e| e.to_string())?;
-            match act {
-                "保存" => {
+            match (act, self.target.as_deref()) {
+                ("保存", _) => {
                     let dir = dirs::picture_dir()
                         .or_else(|| dirs::home_dir().map(|p| p.join("Pictures")))
                         .ok_or(tr("找不到图片目录"))?
@@ -378,31 +473,28 @@ impl Crop {
                     );
                     self.saved = Some(path);
                 }
-                "复制" => {
+                ("复制", _) | (_, None) => {
                     cx.write_to_clipboard(ClipboardItem::new_image(&Image::from_bytes(
                         ImageFormat::Png,
                         png,
                     )));
-                    w.remove_window();
+                    self.session.close(w, cx);
                 }
-                _ => {
-                    if self.key.is_empty() || self.key == BROADCAST_SESSION_KEY {
-                        return Err(tr("请先选择联系人").into());
-                    }
+                (_, Some(key)) => {
                     if png.len() > 32 * 1024 * 1024 {
                         return Err(tr("截图过大（超过 32MB），无法发送").into());
                     }
                     self.owner
                         .update(cx, |s, cx| {
                             s.stage_image(
-                                self.key.clone(),
+                                key.to_owned(),
                                 &Image::from_bytes(ImageFormat::Png, png),
                                 true,
                                 cx,
                             )
                         })
                         .map_err(|e| e.to_string())?;
-                    w.remove_window();
+                    self.session.close(w, cx);
                 }
             }
             Ok::<_, String>(())
@@ -431,7 +523,7 @@ impl Crop {
             }
         } else {
             match k.key.as_str() {
-                "escape" => w.remove_window(),
+                "escape" => self.session.close(w, cx),
                 "enter" => self.output("确认", w, cx),
                 "z" if k.modifiers.control || k.modifiers.platform => self.undo(w),
                 "up" | "down" | "left" | "right" => {
@@ -581,16 +673,12 @@ impl Crop {
             }
             bar = bar.child(
                 icon(id, label, id == "shot-done")
-                    .disabled(
-                        (id == "shot-undo" && !self.raster.can_undo())
-                            || (id == "shot-done"
-                                && (self.key.is_empty() || self.key == BROADCAST_SESSION_KEY)),
-                    )
+                    .disabled(id == "shot-undo" && !self.raster.can_undo())
                     .on_click(cx.listener(move |s, _, w, cx| {
                         s.finish_text(true, w, cx);
                         match id {
                             "shot-undo" => s.undo(w),
-                            "shot-cancel" => w.remove_window(),
+                            "shot-cancel" => s.session.close(w, cx),
                             _ => s.output(label, w, cx),
                         }
                         cx.notify();
@@ -708,7 +796,10 @@ impl Render for Crop {
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseUpEvent, w, cx| s.up(e.position, w, cx)),
             )
-            .on_mouse_down(MouseButton::Right, |_, w, _| w.remove_window());
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|s, _, w, cx| s.session.close(w, cx)),
+            );
         let mut root = div()
             .relative()
             .size_full()
@@ -761,8 +852,27 @@ impl Render for Crop {
 }
 #[cfg(test)]
 mod tests {
-    use super::{moved, ordered, save_png};
+    use super::{capture_target, monitor_slice, moved, ordered, save_png, BROADCAST_SESSION_KEY};
     use gpui::{point, px, size, Bounds};
+
+    #[test]
+    fn screenshot_targets_only_visible_direct_chats() {
+        let peer = "192.0.2.1";
+        assert_eq!(capture_target(peer.into(), false), None);
+        assert_eq!(capture_target(peer.into(), true).as_deref(), Some(peer));
+        assert_eq!(capture_target(String::new(), true), None);
+        assert_eq!(capture_target(BROADCAST_SESSION_KEY.into(), true), None);
+    }
+    #[test]
+    fn capture_slices_align_across_negative_and_offset_outputs() {
+        let left = Bounds::new(point(px(-1280.), px(180.)), size(px(1280.), px(720.)));
+        let right = Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.)));
+        let desktop = Bounds::new(point(px(-1280.), px(0.)), size(px(3200.), px(1080.)));
+        let a = monitor_slice(left, desktop, 6400, 2160).unwrap();
+        let b = monitor_slice(right, desktop, 6400, 2160).unwrap();
+        assert_eq!((a.x(), a.y(), a.width(), a.height()), (0, 360, 2560, 1440));
+        assert_eq!((b.x(), b.y(), b.width(), b.height()), (2560, 0, 3840, 2160));
+    }
     #[test]
     fn reverse_drag_move_and_filename_collision() {
         let r = ordered(point(px(20.), px(30.)), point(px(10.), px(5.)));

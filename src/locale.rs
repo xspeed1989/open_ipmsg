@@ -133,6 +133,11 @@ pub fn tr(s: &'static str) -> &'static str {
         "保存为表情" => "Save as sticker",
         "密钥指纹" => "Key fingerprint",
         "有新消息" => "New message",
+        "显示主窗口" => "Show main window",
+        "刷新在线用户" => "Refresh online users",
+        "显示托盘提示" => "Show tray hint",
+        "单击托盘图标可打开主窗口，右键菜单可退出。" =>
+            "Click the tray icon to open the main window, or right-click to quit.",
         "申请下载" => "Download",
         "查看原图" => "View image",
         "搜索联系人 / 聊天记录" => "Search contacts / chat history",

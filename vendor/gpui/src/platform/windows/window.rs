@@ -745,6 +745,11 @@ impl PlatformWindow for WindowsWindow {
         self.0.hwnd == unsafe { GetActiveWindow() }
     }
 
+    fn is_visible(&self) -> bool {
+        let hwnd = self.0.hwnd;
+        unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+    }
+
     fn is_hovered(&self) -> bool {
         self.0.state.borrow().hovered
     }

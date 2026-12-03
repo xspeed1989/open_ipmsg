@@ -4796,7 +4796,7 @@ dependencies = [
 
 [[package]]
 name = "open-ipmsg-native"
-version = "0.1.26"
+version = "0.1.27"
 dependencies = [
  "aes",
  "arboard",
@@ -4809,6 +4809,7 @@ dependencies = [
  "cosmic-text",
  "ctr",
  "dirs 6.0.0",
+ "embed-resource",
  "encoding_rs",
  "global-hotkey",
  "gpui",

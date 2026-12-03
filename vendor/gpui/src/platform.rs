@@ -480,10 +480,15 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     ) -> Option<oneshot::Receiver<usize>>;
     fn activate(&self);
     fn is_active(&self) -> bool;
+    fn is_visible(&self) -> bool {
+        true
+    }
     fn is_hovered(&self) -> bool;
     fn set_title(&mut self, title: &str);
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance);
-    fn set_visible(&self, _visible: bool) -> anyhow::Result<()> { Ok(()) }
+    fn set_visible(&self, _visible: bool) -> anyhow::Result<()> {
+        Ok(())
+    }
     fn minimize(&self);
     fn zoom(&self);
     fn toggle_fullscreen(&self);
@@ -1146,6 +1151,9 @@ pub struct WindowOptions {
 )]
 pub(crate) struct WindowParams {
     pub bounds: Bounds<Pixels>,
+
+    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
+    pub initial_fullscreen: bool,
 
     /// The titlebar configuration of the window
     #[cfg_attr(feature = "wayland", allow(dead_code))]

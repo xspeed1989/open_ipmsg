@@ -28,6 +28,7 @@ wire_names!(
     WINDOW_VISIBILITY => "window-visibility",
 );
 
+#[cfg(test)]
 pub mod fields {
     pub const ABSENCE_INFO: &[&str] = &["key", "text"];
     pub const FILE_PROGRESS: &[&str] = &[
@@ -57,7 +58,8 @@ pub mod fields {
     pub const WINDOW_VISIBILITY: &[&str] = &["visible"];
 }
 
-/// 事件名 → payload 字段声明（产物生成与对照测试共用一张表）。
+/// 事件名 → payload 字段声明，供协议对照测试使用。
+#[cfg(test)]
 pub fn declared_fields(event: &str) -> Option<&'static [&'static str]> {
     Some(match event {
         evt::ABSENCE_INFO => fields::ABSENCE_INFO,

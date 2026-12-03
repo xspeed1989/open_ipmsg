@@ -191,6 +191,7 @@ impl Chat {
             let full = p.clone();
             return div()
                 .id(("preview", j))
+                .flex_none()
                 .mt(px(6.))
                 .max_w(px(266.))
                 .rounded(px(6.))
@@ -304,6 +305,7 @@ impl Chat {
             }
         }
         h_flex()
+            .flex_none()
             .gap(px(8.))
             .mt(px(
                 if j == 0 && m["text"].as_str().is_some_and(|s| !s.is_empty()) {
@@ -492,6 +494,7 @@ impl Chat {
         let color = if out { sk.own } else { sk.peer };
         let mut bubble = v_flex()
             .relative()
+            .flex_none()
             .max_w(max_width)
             .rounded(px(6.))
             .px(px(11.))
@@ -627,7 +630,15 @@ impl Chat {
             } else if !body.is_empty() {
                 bubble = bubble.child(div().child(self.marked(body, sk)));
             }
-            for (j, f) in files(m).iter().enumerate() {
+            let attachments = files(m);
+            if attachments.iter().any(|f| {
+                let path = PathBuf::from(string(f, "path"));
+                !(media(&path) && path.exists() && (out || f["state"] == "done"))
+            }) {
+                // Measure wrapped file actions with the same width used to paint them.
+                bubble = bubble.w(max_width.min(px(298.)));
+            }
+            for (j, f) in attachments.iter().enumerate() {
                 bubble = bubble.child(self.attachment(m, f, j, pkt, sk, cx));
             }
         }

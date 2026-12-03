@@ -13,7 +13,10 @@ use futures::channel::oneshot::Receiver;
 use raw_window_handle as rwh;
 use wayland_backend::client::ObjectId;
 use wayland_client::WEnum;
-use wayland_client::{Proxy, protocol::wl_surface};
+use wayland_client::{
+    Proxy,
+    protocol::{wl_output::WlOutput, wl_surface},
+};
 use wayland_protocols::wp::viewporter::client::wp_viewport;
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
 use wayland_protocols::xdg::shell::client::xdg_surface;
@@ -76,6 +79,7 @@ impl rwh::HasDisplayHandle for RawWindow {
 #[derive(Debug)]
 struct InProgressConfigure {
     size: Option<Size<Pixels>>,
+    suspended: bool,
     fullscreen: bool,
     maximized: bool,
     resizing: bool,
@@ -169,6 +173,7 @@ pub struct WaylandWindowState {
     shell: ShellSurface,
     acknowledged_first_configure: bool,
     hidden: bool,
+    suspended: bool,
     pending_frame: Option<ObjectId>,
     title: String,
     min_size: Option<Size<Pixels>>,
@@ -187,6 +192,10 @@ pub struct WaylandWindowState {
     maximized: bool,
     tiling: Tiling,
     window_bounds: Bounds<Pixels>,
+    fullscreen_output: Option<WlOutput>,
+    // Hyprland sends Maximized even on first map to suppress decorations.
+    // Its client bit does not reliably report the actual layout maximization.
+    hyprland_maximize: Option<bool>,
     client: WaylandClientStatePtr,
     handle: AnyWindowHandle,
     active: bool,
@@ -237,6 +246,7 @@ impl WaylandWindowState {
             shell,
             acknowledged_first_configure: false,
             hidden: false,
+            suspended: false,
             pending_frame: None,
             title,
             min_size: options.window_min_size,
@@ -254,6 +264,8 @@ impl WaylandWindowState {
             maximized: false,
             tiling: Tiling::default(),
             window_bounds: options.bounds,
+            fullscreen_output: None,
+            hyprland_maximize: std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").map(|_| false),
             in_progress_configure: None,
             resize_throttle: false,
             client,
@@ -345,13 +357,25 @@ impl WaylandWindow {
         params: WindowParams,
         appearance: WindowAppearance,
         parent: Option<XdgToplevel>,
+        target_output: Option<ObjectId>,
     ) -> anyhow::Result<(Self, ObjectId)> {
         let parent = if params.kind == WindowKind::Floating {
             parent
         } else {
             None
         };
+        let initial_fullscreen = params.initial_fullscreen;
         let shell = ShellSurface::new(&globals, parent, params.window_min_size);
+        if params.kind == WindowKind::Floating && !params.is_resizable {
+            let size = params.bounds.size;
+            // Fixed-size transient windows float even when this app has no focused parent.
+            shell
+                .toplevel
+                .set_min_size(size.width.0 as i32, size.height.0 as i32);
+            shell
+                .toplevel
+                .set_max_size(size.width.0 as i32, size.height.0 as i32);
+        }
         let surface = shell.surface.clone();
 
         let this = Self(WaylandWindowStatePtr {
@@ -367,7 +391,18 @@ impl WaylandWindow {
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
         });
 
-        // Kick things off
+        this.borrow_mut().fullscreen_output = target_output.and_then(|id| {
+            let connection = wayland_client::Connection::from_backend(surface.backend().upgrade()?);
+            WlOutput::from_id(&connection, id).ok()
+        });
+        if initial_fullscreen {
+            let state = this.borrow();
+            state
+                .shell
+                .toplevel
+                .set_fullscreen(state.fullscreen_output.as_ref());
+        }
+        // The first configure must be for fullscreen, not a tiled placeholder.
         surface.commit();
 
         Ok((this, surface.id()))
@@ -442,6 +477,7 @@ impl WaylandWindowStatePtr {
 
                 if let Some(mut configure) = state.in_progress_configure.take() {
                     let got_unmaximized = state.maximized && !configure.maximized;
+                    state.suspended = configure.suspended;
                     state.fullscreen = configure.fullscreen;
                     state.maximized = configure.maximized;
                     state.tiling = configure.tiling;
@@ -548,6 +584,7 @@ impl WaylandWindowStatePtr {
 
                 let states = extract_states::<xdg_toplevel::State>(&states);
 
+                let mut suspended = false;
                 let mut tiling = Tiling::default();
                 let mut fullscreen = false;
                 let mut maximized = false;
@@ -562,6 +599,7 @@ impl WaylandWindowStatePtr {
                             fullscreen = true;
                         }
                         xdg_toplevel::State::Resizing => resizing = true,
+                        xdg_toplevel::State::Suspended => suspended = true,
                         xdg_toplevel::State::TiledTop => {
                             tiling.top = true;
                         }
@@ -587,6 +625,7 @@ impl WaylandWindowStatePtr {
                 let mut state = self.state.borrow_mut();
                 state.in_progress_configure = Some(InProgressConfigure {
                     size,
+                    suspended,
                     fullscreen,
                     maximized,
                     resizing,
@@ -864,7 +903,8 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn is_maximized(&self) -> bool {
-        self.borrow().maximized
+        let state = self.borrow();
+        state.hyprland_maximize.unwrap_or(state.maximized)
     }
 
     fn window_bounds(&self) -> WindowBounds {
@@ -992,6 +1032,18 @@ impl PlatformWindow for WaylandWindow {
         self.borrow().active
     }
 
+    fn is_visible(&self) -> bool {
+        let state = self.borrow();
+        // ponytail: xdg-shell before v6 cannot report suspension. Only stage captures from
+        // a focused window on those compositors rather than risk attaching in the background.
+        !state.hidden
+            && if state.shell.toplevel.version() >= 6 {
+                !state.suspended
+            } else {
+                state.active
+            }
+    }
+
     fn is_hovered(&self) -> bool {
         self.borrow().hovered
     }
@@ -1037,8 +1089,10 @@ impl PlatformWindow for WaylandWindow {
             shell.toplevel.set_app_id(id.clone());
         }
         if state.fullscreen {
-            shell.toplevel.set_fullscreen(None);
-        } else if state.maximized {
+            shell
+                .toplevel
+                .set_fullscreen(state.fullscreen_output.as_ref());
+        } else if state.hyprland_maximize.unwrap_or(state.maximized) {
             shell.toplevel.set_maximized();
         }
         if let Some(d) = &shell.decoration {
@@ -1057,6 +1111,7 @@ impl PlatformWindow for WaylandWindow {
         state.outputs.clear();
         state.display = None;
         state.hidden = false;
+        state.suspended = false;
         update_window(state);
         self.borrow().shell.surface.commit();
         Ok(())
@@ -1067,8 +1122,12 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn zoom(&self) {
-        let state = self.borrow();
-        if !state.maximized {
+        let mut state = self.borrow_mut();
+        let maximize = !state.hyprland_maximize.unwrap_or(state.maximized);
+        if let Some(requested) = &mut state.hyprland_maximize {
+            *requested = maximize;
+        }
+        if maximize {
             state.shell.toplevel.set_maximized();
         } else {
             state.shell.toplevel.unset_maximized();
@@ -1078,7 +1137,10 @@ impl PlatformWindow for WaylandWindow {
     fn toggle_fullscreen(&self) {
         let mut state = self.borrow_mut();
         if !state.fullscreen {
-            state.shell.toplevel.set_fullscreen(None);
+            state
+                .shell
+                .toplevel
+                .set_fullscreen(state.fullscreen_output.as_ref());
         } else {
             state.shell.toplevel.unset_fullscreen();
         }

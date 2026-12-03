@@ -94,6 +94,12 @@ sleep .25; [[ $(timeout 3 xclip -selection clipboard -out) == 'unsent draft' ]] 
 echo 'PASS: × and Ctrl+W hide; tray and relaunch restore the same window and draft'
 logs=$XDG_DATA_HOME/io.github.open-ipmsg.app/logs
 mkdir -p "$logs"
+xdotool type 'first-line'
+xdotool key ctrl+Return
+xdotool type 'second-line'
+xdotool key Return
+until_true grep -Fq '"text":"first-line\nsecond-line"' "$logs/255.255.255.255.jsonl"
+echo 'PASS: Ctrl+Enter inserts a newline; Enter sends the multiline draft'
 printf '%s\n' '{"dir":"in","pkt":1,"ts":1,"text":"test"}' >"$logs/192.0.2.99.jsonl"
 xdotool mousemove --window "$w" 125 125 click 1 # refresh the broadcast view; leave the peer unread
 check_icon unread

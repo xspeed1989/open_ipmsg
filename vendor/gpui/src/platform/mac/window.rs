@@ -1225,6 +1225,15 @@ impl PlatformWindow for MacWindow {
         unsafe { self.0.lock().native_window.isKeyWindow() == YES }
     }
 
+    fn is_visible(&self) -> bool {
+        let window = self.0.lock().native_window;
+        unsafe {
+            let visible: BOOL = msg_send![window, isVisible];
+            let minimized: BOOL = msg_send![window, isMiniaturized];
+            visible == YES && minimized == NO
+        }
+    }
+
     // is_hovered is unused on macOS. See Window::is_window_hovered.
     fn is_hovered(&self) -> bool {
         false

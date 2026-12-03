@@ -228,7 +228,12 @@ pub fn backdrop() -> Div {
     div().absolute().inset_0().top(px(34.)).occlude()
 }
 /// Windows delegates hit testing to the OS (snap layouts); only Linux needs click handlers.
-pub fn titlebar(sk: Skin, w: &Window, close: impl Fn(&mut Window) + Clone + 'static) -> AnyElement {
+pub fn titlebar(
+    sk: Skin,
+    w: &Window,
+    close: impl Fn(&mut Window) + Clone + 'static,
+    minimize: impl Fn(&mut Window) + Clone + 'static,
+) -> AnyElement {
     let brand = h_flex()
         .gap(px(6.))
         .child(
@@ -270,7 +275,8 @@ pub fn titlebar(sk: Skin, w: &Window, close: impl Fn(&mut Window) + Clone + 'sta
                 .when(cfg!(target_os = "linux"), |d| {
                     d.on_mouse_down(MouseButton::Left, |e, w, _| {
                         if e.click_count == 2 {
-                            w.zoom_window()
+                            w.zoom_window();
+                            w.refresh();
                         } else {
                             w.start_window_move()
                         }
@@ -293,9 +299,14 @@ pub fn titlebar(sk: Skin, w: &Window, close: impl Fn(&mut Window) + Clone + 'sta
         ("window-close", WindowControlArea::Close, "关闭窗口"),
     ] {
         let close = close.clone();
+        let minimize = minimize.clone();
         bar = bar.child(
             h_flex()
-                .id(id)
+                .id(if area == WindowControlArea::Max {
+                    "window-zoom"
+                } else {
+                    id
+                })
                 .h_full()
                 .w(px(44.))
                 .justify_center()
@@ -313,9 +324,12 @@ pub fn titlebar(sk: Skin, w: &Window, close: impl Fn(&mut Window) + Clone + 'sta
                 .when(cfg!(windows), |d| d.window_control_area(area))
                 .when(!cfg!(windows), |d| {
                     d.on_click(move |_, w, _| match id {
-                        "window-min" => w.minimize_window(),
+                        "window-min" => minimize(w),
                         "window-close" => close(w),
-                        _ => w.zoom_window(),
+                        _ => {
+                            w.zoom_window();
+                            w.refresh();
+                        }
                     })
                 }),
         );

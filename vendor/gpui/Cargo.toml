@@ -80,7 +80,7 @@ wayland = [
     "xkbcommon",
     "open",
 ]
-windows-manifest = []
+windows-manifest = ["dep:embed-resource"]
 x11 = [
     "blade-graphics",
     "blade-macros",
@@ -600,8 +600,9 @@ version = "0.2"
 [target.'cfg(target_os = "windows")'.dependencies.windows-registry]
 version = "0.5"
 
-[target.'cfg(target_os = "windows")'.build-dependencies.embed-resource]
+[build-dependencies.embed-resource]
 version = "3.0"
+optional = true
 
 [lints.clippy]
 dbg_macro = "deny"

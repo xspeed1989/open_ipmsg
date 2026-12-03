@@ -60,6 +60,7 @@ use wayland_protocols::xdg::activation::v1::client::{xdg_activation_token_v1, xd
 use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
 };
+use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols_plasma::blur::client::{org_kde_kwin_blur, org_kde_kwin_blur_manager};
 use xkbcommon::xkb::ffi::XKB_KEYMAP_FORMAT_TEXT_V1;
@@ -109,6 +110,7 @@ pub struct Globals {
     pub primary_selection_manager:
         Option<zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1>,
     pub wm_base: xdg_wm_base::XdgWmBase,
+    output_manager: Option<zxdg_output_manager_v1::ZxdgOutputManagerV1>,
     pub shm: wl_shm::WlShm,
     pub seat: wl_seat::WlSeat,
     pub viewporter: Option<wp_viewporter::WpViewporter>,
@@ -148,7 +150,8 @@ impl Globals {
             primary_selection_manager: globals.bind(&qh, 1..=1, ()).ok(),
             shm: globals.bind(&qh, 1..=1, ()).unwrap(),
             seat,
-            wm_base: globals.bind(&qh, 2..=5, ()).unwrap(),
+            wm_base: globals.bind(&qh, 2..=6, ()).unwrap(),
+            output_manager: globals.bind(&qh, 1..=2, ()).ok(),
             viewporter: globals.bind(&qh, 1..=1, ()).ok(),
             fractional_scale_manager: globals.bind(&qh, 1..=1, ()).ok(),
             decoration_manager: globals.bind(&qh, 1..=1, ()).ok(),
@@ -176,6 +179,7 @@ impl InProgressOutput {
                 name: self.name.clone(),
                 scale,
                 bounds: Bounds::new(position, size),
+                logical_bounds: Bounds::default(),
             })
         } else {
             None
@@ -188,6 +192,17 @@ pub struct Output {
     pub name: Option<String>,
     pub scale: i32,
     pub bounds: Bounds<DevicePixels>,
+    logical_bounds: Bounds<Pixels>,
+}
+
+impl Output {
+    fn display_bounds(&self) -> Bounds<Pixels> {
+        if self.logical_bounds.size.width > px(0.) && self.logical_bounds.size.height > px(0.) {
+            self.logical_bounds
+        } else {
+            self.bounds.to_pixels(self.scale as f32)
+        }
+    }
 }
 
 pub(crate) struct WaylandClientState {
@@ -373,7 +388,10 @@ impl WaylandClientStatePtr {
     pub fn replace_window_surface(&self, old: &ObjectId, new: ObjectId) {
         let client = self.get_client();
         let mut state = client.borrow_mut();
-        let window = state.windows.remove(old).expect("registered Wayland window");
+        let window = state
+            .windows
+            .remove(old)
+            .expect("registered Wayland window");
         state.windows.insert(new, window);
     }
 
@@ -646,7 +664,7 @@ impl LinuxClient for WaylandClient {
                 Rc::new(WaylandDisplay {
                     id: id.clone(),
                     name: output.name.clone(),
-                    bounds: output.bounds.to_pixels(output.scale as f32),
+                    bounds: output.display_bounds(),
                 }) as Rc<dyn PlatformDisplay>
             })
             .collect()
@@ -662,7 +680,7 @@ impl LinuxClient for WaylandClient {
                     Rc::new(WaylandDisplay {
                         id: object_id.clone(),
                         name: output.name.clone(),
-                        bounds: output.bounds.to_pixels(output.scale as f32),
+                        bounds: output.display_bounds(),
                     }) as Rc<dyn PlatformDisplay>
                 })
             })
@@ -704,6 +722,13 @@ impl LinuxClient for WaylandClient {
 
         let parent = state.keyboard_focused_window.as_ref().map(|w| w.toplevel());
 
+        let target_output = params.display_id.and_then(|id| {
+            state
+                .outputs
+                .keys()
+                .find(|o| o.protocol_id() == id.0)
+                .cloned()
+        });
         let (window, surface_id) = WaylandWindow::new(
             handle,
             state.globals.clone(),
@@ -712,6 +737,7 @@ impl LinuxClient for WaylandClient {
             params,
             state.common.appearance,
             parent,
+            target_output,
         )?;
         state.windows.insert(surface_id, window.0.clone());
 
@@ -835,12 +861,19 @@ impl LinuxClient for WaylandClient {
             return;
         };
         if state.mouse_focused_window.is_some() || state.keyboard_focused_window.is_some() {
-            state.clipboard.set(item);
-            let serial = state.serial_tracker.get(SerialKind::KeyPress);
+            let serial = state.serial_tracker.input_serial();
             let data_source = data_device_manager.create_data_source(&state.globals.qh, ());
-            for mime_type in TEXT_MIME_TYPES {
-                data_source.offer(mime_type.to_string());
+            if item.text().is_some() {
+                for mime_type in TEXT_MIME_TYPES {
+                    data_source.offer(mime_type.to_string());
+                }
             }
+            for entry in item.entries() {
+                if let crate::ClipboardEntry::Image(image) = entry {
+                    data_source.offer(image.format.mime_type().into());
+                }
+            }
+            state.clipboard.set(item);
             data_source.offer(state.clipboard.self_mime());
             data_device.set_selection(Some(&data_source), serial);
         }
@@ -1010,6 +1043,35 @@ impl Dispatch<wl_surface::WlSurface, ()> for WaylandClientStatePtr {
     }
 }
 
+delegate_noop!(WaylandClientStatePtr: ignore zxdg_output_manager_v1::ZxdgOutputManagerV1);
+
+impl Dispatch<zxdg_output_v1::ZxdgOutputV1, ObjectId> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        _: &zxdg_output_v1::ZxdgOutputV1,
+        event: zxdg_output_v1::Event,
+        id: &ObjectId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let client = this.get_client();
+        let mut state = client.borrow_mut();
+        let Some(output) = state.outputs.get_mut(id) else {
+            return;
+        };
+        // wl_output's integer buffer scale is not the compositor's logical layout scale.
+        match event {
+            zxdg_output_v1::Event::LogicalPosition { x, y } => {
+                output.logical_bounds.origin = point(px(x as f32), px(y as f32));
+            }
+            zxdg_output_v1::Event::LogicalSize { width, height } => {
+                output.logical_bounds.size = size(px(width as f32), px(height as f32));
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Dispatch<wl_output::WlOutput, ()> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
@@ -1042,6 +1104,9 @@ impl Dispatch<wl_output::WlOutput, ()> for WaylandClientStatePtr {
             wl_output::Event::Done => {
                 if let Some(complete) = in_progress_output.complete() {
                     state.outputs.insert(output.id(), complete);
+                    if let Some(manager) = &state.globals.output_manager {
+                        manager.get_xdg_output(output, &state.globals.qh, output.id());
+                    }
                 }
                 state.in_progress_outputs.remove(&output.id());
             }

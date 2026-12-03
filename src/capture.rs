@@ -52,27 +52,9 @@ pub enum ShotErr {
     MacPermission,
     /// 平台抓屏 API 失败
     CaptureFailed(String),
-    /// 已有一次抓屏在途，这次直接拒绝（用户不需要处理，前端据码静默）
-    Busy,
 }
 
 impl ShotErr {
-    pub fn code(&self) -> &'static str {
-        match self {
-            #[cfg(target_os = "linux")]
-            ShotErr::PortalMissing(_) => "PORTAL_MISSING",
-            #[cfg(target_os = "linux")]
-            ShotErr::PortalDenied(_) => "PORTAL_DENIED",
-            ShotErr::Timeout => "PORTAL_TIMEOUT",
-            #[cfg(target_os = "linux")]
-            ShotErr::Decode(_) => "DECODE_FAILED",
-            #[cfg(target_os = "macos")]
-            ShotErr::MacPermission => "MAC_PERMISSION",
-            ShotErr::CaptureFailed(_) => "CAPTURE_FAILED",
-            ShotErr::Busy => "CAPTURE_BUSY",
-        }
-    }
-
     pub fn message(&self) -> String {
         match self {
             #[cfg(target_os = "linux")]
@@ -91,7 +73,6 @@ impl ShotErr {
                     .into()
             }
             ShotErr::CaptureFailed(e) => format!("抓屏失败：{e}"),
-            ShotErr::Busy => "正在截屏，请稍候".into(),
         }
     }
 }
@@ -99,18 +80,13 @@ impl ShotErr {
 /// 一次抓屏的结果
 pub struct Captured {
     pub png: Vec<u8>,
-    pub width: u32,
-    pub height: u32,
 }
 
-/// PNG 字节 → 尺寸。只有 Linux 的 portal 直接给整张 PNG，需要从这里读尺寸；
-/// Windows（GDI + encode_png）与 macOS（ImageEncoder + put_pixel 拼图）都是
-/// 自己编码出 PNG，不经过本函数。
+/// 校验 Linux portal 返回的 PNG；Windows 和 macOS 的 PNG 由本程序编码。
 #[cfg(target_os = "linux")]
 pub fn decode_captured(png: Vec<u8>) -> Result<Captured, ShotErr> {
-    let img = image::load_from_memory(&png).map_err(|e| ShotErr::Decode(e.to_string()))?;
-    let (width, height) = (img.width(), img.height());
-    Ok(Captured { png, width, height })
+    image::load_from_memory(&png).map_err(|e| ShotErr::Decode(e.to_string()))?;
+    Ok(Captured { png })
 }
 
 /// 抓取整个工作区（原生物理像素）。
@@ -358,11 +334,7 @@ mod platform {
         image::codecs::png::PngEncoder::new(&mut png)
             .write_image(img.as_raw(), w, h, image::ExtendedColorType::Rgba8)
             .map_err(|e| ShotErr::CaptureFailed(format!("PNG 编码失败: {e}")))?;
-        Ok(Captured {
-            png,
-            width: w,
-            height: h,
-        })
+        Ok(Captured { png })
     }
 }
 
@@ -459,11 +431,7 @@ mod platform {
         image::codecs::png::PngEncoder::new(&mut png)
             .write_image(canvas.as_raw(), w, h, image::ExtendedColorType::Rgba8)
             .map_err(|e| ShotErr::CaptureFailed(format!("PNG 编码失败: {e}")))?;
-        Ok(Captured {
-            png,
-            width: w,
-            height: h,
-        })
+        Ok(Captured { png })
     }
 
     /// macOS 的 TCC 屏幕录制权限预检 + 申请。

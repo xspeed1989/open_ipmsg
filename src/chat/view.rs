@@ -741,10 +741,16 @@ impl Chat {
                         .border_color(sk.line)
                         .bg(sk.card)
                         .child(if super::message::media(&p) {
-                            crate::media::thumbnail(p.clone())
+                            div()
                                 .size(px(42.))
+                                .flex_none()
+                                .overflow_hidden()
                                 .rounded(px(4.))
-                                .object_fit(ObjectFit::Cover)
+                                .child(
+                                    crate::media::thumbnail(p.clone())
+                                        .size_full()
+                                        .object_fit(ObjectFit::Cover),
+                                )
                                 .into_any_element()
                         } else {
                             h_flex()
@@ -785,13 +791,28 @@ impl Chat {
                 || draft.is_some_and(|d| !d.paths.is_empty()));
         composer
             .child(
-                div().mx(px(12.)).mt(px(4.)).child(
-                    Input::new(&self.input)
-                        .appearance(false)
-                        .p_0()
-                        .text_size(px(14.))
-                        .h(px(88.)),
-                ),
+                div()
+                    .key_context("ChatComposer")
+                    .capture_action(cx.listener(|s, _: &gpui_component::input::Paste, _, cx| {
+                        s.paste_attachment(cx)
+                    }))
+                    .on_action(
+                        cx.listener(|s, _: &super::SendDraft, w, cx| {
+                            s.composer_enter(false, w, cx)
+                        }),
+                    )
+                    .on_action(cx.listener(|s, _: &super::DraftNewline, w, cx| {
+                        s.composer_enter(true, w, cx)
+                    }))
+                    .mx(px(12.))
+                    .mt(px(4.))
+                    .child(
+                        Input::new(&self.input)
+                            .appearance(false)
+                            .p_0()
+                            .text_size(px(14.))
+                            .h(px(88.)),
+                    ),
             )
             .child(
                 h_flex()
@@ -1257,7 +1278,12 @@ impl Chat {
 impl Render for Chat {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let sk = Skin::get(cx);
-        let title = crate::skin::titlebar(sk, w, self.desktop.close_handler());
+        let title = crate::skin::titlebar(
+            sk,
+            w,
+            self.desktop.close_handler(),
+            self.desktop.minimize_handler(),
+        );
         let body = h_flex()
             .flex_1()
             .min_h_0()

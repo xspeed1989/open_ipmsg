@@ -5,6 +5,8 @@ use global_hotkey::{hotkey::HotKey, GlobalHotKeyEvent, GlobalHotKeyManager, HotK
 #[derive(Clone)]
 pub enum Action {
     Open(Option<String>),
+    RefreshUsers,
+    TrayHint,
     Quit,
     Shot,
     Transfer(serde_json::Value),
@@ -12,6 +14,13 @@ pub enum Action {
     Incoming(String),
     Absence(String, String),
 }
+const TRAY_MENU: [(&str, &str, Action); 4] = [
+    ("open", "显示主窗口", Action::Open(None)),
+    ("refresh", "刷新在线用户", Action::RefreshUsers),
+    ("tray-hint", "显示托盘提示", Action::TrayHint),
+    ("quit", "退出", Action::Quit),
+];
+
 #[cfg(target_os = "linux")]
 enum TrayUpdate {
     Hidden,
@@ -101,13 +110,18 @@ impl Desktop {
             tray,
         }
     }
-    pub fn notify_message(&self, key: String, _rt: &tokio::runtime::Handle) {
+    pub fn notify_message(&self, key: String, rt: &tokio::runtime::Handle) {
+        let body = format!("{key}: {}", tr("有新消息"));
+        self.notify(&body, Some(key), rt);
+    }
+    pub fn notify_tray_hint(&self, rt: &tokio::runtime::Handle) {
+        self.notify(tr("单击托盘图标可打开主窗口，右键菜单可退出。"), None, rt);
+    }
+    fn notify(&self, body: &str, key: Option<String>, _rt: &tokio::runtime::Handle) {
         use notify_rust::{Notification, NotificationResponse};
 
         let mut notice = Notification::new();
-        notice
-            .summary("Open IPMsg")
-            .body(&format!("{key}: {}", tr("有新消息")));
+        notice.summary("Open IPMsg").body(body);
         #[cfg(target_os = "linux")]
         notice.icon("open-ipmsg").action("default", tr("打开"));
         notice.action("open", tr("打开"));
@@ -117,7 +131,7 @@ impl Desktop {
             if response.is_default_action()
                 || matches!(response, NotificationResponse::Action(id) if id == "open")
             {
-                let _ = actions.try_send(Action::Open(Some(key)));
+                let _ = actions.try_send(Action::Open(key));
             }
         };
         #[cfg(target_os = "linux")]
@@ -133,6 +147,19 @@ impl Desktop {
                 crate::oim_log!("系统通知失败: {e}");
             }
         });
+    }
+    pub fn minimize_handler(&self) -> impl Fn(&mut gpui::Window) + Clone + 'static {
+        #[cfg(target_os = "linux")]
+        let hide_to_tray = self.tray.is_some() && gpui::guess_compositor() == "Wayland";
+        move |w| {
+            // Wayland compositors can ignore set_minimized. Only hide if the tray can restore us.
+            #[cfg(target_os = "linux")]
+            if hide_to_tray {
+                w.hide_window();
+                return;
+            }
+            w.minimize_window();
+        }
     }
     pub fn close_handler(&self) -> impl Fn(&mut gpui::Window) + Clone + 'static {
         let tray = self.tray.clone();
@@ -204,19 +231,23 @@ impl ksni::Tray for Tray {
         let _ = self.actions.try_send(Action::Open(None));
     }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
-        [("打开", Action::Open(None)), ("退出", Action::Quit)]
-            .into_iter()
-            .map(|(label, a)| {
+        let mut menu = Vec::new();
+        for (id, label, action) in TRAY_MENU {
+            if id == "quit" {
+                menu.push(ksni::MenuItem::Separator);
+            }
+            menu.push(
                 ksni::menu::StandardItem {
                     label: tr(label).into(),
                     activate: Box::new(move |s: &mut Self| {
-                        let _ = s.actions.try_send(a.clone());
+                        let _ = s.actions.try_send(action.clone());
                     }),
                     ..Default::default()
                 }
-                .into()
-            })
-            .collect()
+                .into(),
+            );
+        }
+        menu
     }
 }
 #[cfg(target_os = "linux")]
@@ -290,10 +321,55 @@ fn tray(
     });
     Some(tx)
 }
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn tray_menu_restores_legacy_entries() {
+    use ksni::{MenuItem, Tray as _};
+
+    let (actions, received) = async_channel::unbounded();
+    let mut tray = Tray {
+        actions,
+        logo: ksni::Icon {
+            width: 1,
+            height: 1,
+            data: vec![0; 4],
+        },
+        unread: 0,
+        blank: false,
+    };
+    let labels: Vec<_> = tray
+        .menu()
+        .into_iter()
+        .map(|item| match item {
+            MenuItem::Standard(item) => {
+                (item.activate)(&mut tray);
+                item.label
+            }
+            MenuItem::Separator => String::new(),
+            _ => panic!("unexpected tray menu item"),
+        })
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            tr("显示主窗口"),
+            tr("刷新在线用户"),
+            tr("显示托盘提示"),
+            "",
+            tr("退出")
+        ]
+    );
+    assert!(matches!(received.try_recv(), Ok(Action::Open(None))));
+    assert!(matches!(received.try_recv(), Ok(Action::RefreshUsers)));
+    assert!(matches!(received.try_recv(), Ok(Action::TrayHint)));
+    assert!(matches!(received.try_recv(), Ok(Action::Quit)));
+    assert!(received.is_empty());
+}
+
 #[cfg(not(target_os = "linux"))]
 fn tray(tx: Sender<Action>) -> Option<tray_icon::TrayIcon> {
     use tray_icon::{
-        menu::{Menu, MenuEvent, MenuItem},
+        menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
         Icon, TrayIconBuilder, TrayIconEvent,
     };
     let pixels = image::load_from_memory(include_bytes!("../icons/tray.png"))
@@ -301,10 +377,14 @@ fn tray(tx: Sender<Action>) -> Option<tray_icon::TrayIcon> {
         .into_rgba8();
     let (w, h) = pixels.dimensions();
     let icon = Icon::from_rgba(pixels.into_raw(), w, h).ok()?;
-    let open = MenuItem::with_id("open", tr("打开"), true, None);
-    let quit = MenuItem::with_id("quit", tr("退出"), true, None);
     let menu = Menu::new();
-    menu.append_items(&[&open, &quit]).ok()?;
+    for (id, label, _) in TRAY_MENU {
+        if id == "quit" {
+            menu.append(&PredefinedMenuItem::separator()).ok()?;
+        }
+        menu.append(&MenuItem::with_id(id, tr(label), true, None))
+            .ok()?;
+    }
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
@@ -314,11 +394,9 @@ fn tray(tx: Sender<Action>) -> Option<tray_icon::TrayIcon> {
         .ok()?;
     let send = tx.clone();
     MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
-        let _ = send.try_send(if e.id == "quit" {
-            Action::Quit
-        } else {
-            Action::Open(None)
-        });
+        if let Some((_, _, action)) = TRAY_MENU.into_iter().find(|(id, _, _)| e.id == *id) {
+            let _ = send.try_send(action);
+        }
     }));
     TrayIconEvent::set_event_handler(Some(move |e| {
         if matches!(

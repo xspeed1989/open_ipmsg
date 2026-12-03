@@ -958,6 +958,8 @@ impl Window {
             handle,
             WindowParams {
                 bounds,
+                #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
+                initial_fullscreen: matches!(window_bounds, Some(WindowBounds::Fullscreen(_))),
                 titlebar,
                 kind,
                 is_movable,
@@ -1000,7 +1002,12 @@ impl Window {
 
         if let Some(ref window_open_state) = window_bounds {
             match window_open_state {
-                WindowBounds::Fullscreen(_) => platform_window.toggle_fullscreen(),
+                WindowBounds::Fullscreen(_) => {
+                    // Wayland applies this before the first surface commit.
+                    if cx.platform.compositor_name() != "Wayland" {
+                        platform_window.toggle_fullscreen();
+                    }
+                }
                 WindowBounds::Maximized(_) => platform_window.zoom(),
                 WindowBounds::Windowed(_) => {}
             }
@@ -1717,6 +1724,11 @@ impl Window {
     /// Returns the size of the drawable area within the window.
     pub fn viewport_size(&self) -> Size<Pixels> {
         self.viewport_size
+    }
+
+    /// Returns whether the window is shown and not minimized, as reported by the platform.
+    pub fn is_window_visible(&self) -> bool {
+        !self.hidden.get() && self.platform_window.is_visible()
     }
 
     /// Returns whether this window is focused by the operating system (receiving key events).
@@ -4112,7 +4124,8 @@ impl Window {
 
     /// Withdraw the window without destroying its views. Use `activate_window` to restore it.
     pub fn hide_window(&self) {
-        if !self.hidden.replace(true) && self.platform_window.set_visible(false).log_err().is_none() {
+        if !self.hidden.replace(true) && self.platform_window.set_visible(false).log_err().is_none()
+        {
             self.hidden.set(false);
         }
     }

@@ -2,7 +2,7 @@
 # 用已编译好的 release 二进制打出 Arch Linux 包（.pkg.tar.zst）。
 #
 # 使用与安装包相同的 GPUI 二进制，不需要 Web 资源。
-#   用法: scripts/build-arch.sh [--bin 路径] [--version 版本] [--out 输出目录]
+#   用法: scripts/build-arch.sh [--bin 路径] [--version 版本] [--pkgrel 打包修订号] [--out 输出目录]
 #
 # 在 root 下（容器/CI）会自动切到普通用户执行 makepkg —— makepkg 拒绝以 root 运行。
 set -euo pipefail
@@ -11,11 +11,13 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="$ROOT/target/release/open-ipmsg"
 OUT="$ROOT/dist-packages"
 VERSION=""
+PKGREL=1
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --bin) BIN="$2"; shift 2 ;;
     --version) VERSION="$2"; shift 2 ;;
+    --pkgrel) PKGREL="$2"; shift 2 ;;
     --out) OUT="$2"; shift 2 ;;
     -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
     *) echo "未知参数: $1" >&2; exit 2 ;;
@@ -25,6 +27,7 @@ done
 if [[ -z "$VERSION" ]]; then
   VERSION="$(awk -F '"' '/^version = / {print $2; exit}' "$ROOT/Cargo.toml")"
 fi
+[[ "$PKGREL" =~ ^[1-9][0-9]*(\.[0-9]+)?$ ]] || { echo "无效的打包修订号: $PKGREL" >&2; exit 2; }
 [[ -x "$BIN" ]] || { echo "先执行 cargo build --release --locked" >&2; exit 1; }
 
 # makepkg 不允许 root 执行：在容器里自动降权重跑一遍
@@ -32,7 +35,7 @@ if [[ "$(id -u)" -eq 0 ]]; then
   id builder &>/dev/null || useradd -m builder
   mkdir -p "$OUT"
   chown builder "$OUT"
-  exec sudo -H -u builder "$0" --bin "$BIN" --version "$VERSION" --out "$OUT"
+  exec sudo -H -u builder "$0" --bin "$BIN" --version "$VERSION" --pkgrel "$PKGREL" --out "$OUT"
 fi
 
 WORK="$(mktemp -d)"
@@ -54,7 +57,7 @@ cat > "$WORK/PKGBUILD" <<PKGEOF
 # 由 scripts/build-arch.sh 生成：把已编译的二进制装进 Arch 包
 pkgname=open-ipmsg
 pkgver=$VERSION
-pkgrel=1
+pkgrel=$PKGREL
 pkgdesc="局域网即时通讯客户端（IP Messenger 协议，UDP/TCP 2425）"
 arch=('x86_64')
 url="https://github.com/xspeed1989/open_ipmsg"

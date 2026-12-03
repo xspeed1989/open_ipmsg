@@ -9,6 +9,7 @@ use std::env;
 fn main() {
     let target = env::var("CARGO_CFG_TARGET_OS");
     println!("cargo::rustc-check-cfg=cfg(gles)");
+    println!("cargo::rustc-check-cfg=cfg(cross_windows_shaders)");
 
     #[cfg(any(
         not(any(target_os = "macos", target_os = "windows")),
@@ -24,6 +25,11 @@ fn main() {
         Ok("windows") => {
             #[cfg(target_os = "windows")]
             windows::build();
+            // FXC is a Windows host tool. Compile embedded HLSL on the target instead.
+            #[cfg(not(target_os = "windows"))]
+            println!("cargo::rustc-cfg=cross_windows_shaders");
+            #[cfg(feature = "windows-manifest")]
+            embed_windows_manifest();
         }
         _ => (),
     };
@@ -245,6 +251,17 @@ mod macos {
     }
 }
 
+#[cfg(feature = "windows-manifest")]
+fn embed_windows_manifest() {
+    let manifest = std::path::Path::new("resources/windows/gpui.manifest.xml");
+    let rc_file = std::path::Path::new("resources/windows/gpui.rc");
+    println!("cargo:rerun-if-changed={}", manifest.display());
+    println!("cargo:rerun-if-changed={}", rc_file.display());
+    embed_resource::compile(rc_file, embed_resource::NONE)
+        .manifest_required()
+        .unwrap();
+}
+
 #[cfg(target_os = "windows")]
 mod windows {
     use std::{
@@ -258,21 +275,6 @@ mod windows {
         // Compile HLSL shaders
         #[cfg(not(debug_assertions))]
         compile_shaders();
-
-        // Embed the Windows manifest and resource file
-        #[cfg(feature = "windows-manifest")]
-        embed_resource();
-    }
-
-    #[cfg(feature = "windows-manifest")]
-    fn embed_resource() {
-        let manifest = std::path::Path::new("resources/windows/gpui.manifest.xml");
-        let rc_file = std::path::Path::new("resources/windows/gpui.rc");
-        println!("cargo:rerun-if-changed={}", manifest.display());
-        println!("cargo:rerun-if-changed={}", rc_file.display());
-        embed_resource::compile(rc_file, embed_resource::NONE)
-            .manifest_required()
-            .unwrap();
     }
 
     /// You can set the `GPUI_FXC_PATH` environment variable to specify the path to the fxc.exe compiler.

@@ -862,22 +862,7 @@ pub async fn send_one(
 
 /* ================= Tauri 命令 ================= */
 
-/// 本地是否已有可用的图片文件；path 不可用时按 name 在下载目录里兜底找。
-///
-/// 聊天里的附件记录不可全信：官方客户端历史导入的附件只有文件名没有内容；
-/// 下载已完整落盘、追踪状态却记成 failed 的情况也真实存在（2026-09 真机实测：
-/// 文件字节数与公告一致、PNG 以 IEND+CRC 正常收尾，状态却是 failed）。
-/// 前端在「添加到表情」前先问这个，否则会把「本地明明有」判成「还没下载」。
-///
-/// name 只取最后一段，杜绝 `../` 之类的路径穿越。
-pub async fn emoji_src_available(
-    path: String,
-    name: Option<String>,
-    st: &SharedState,
-) -> Result<serde_json::Value, String> {
-    Ok(src_available_payload(&path, name.as_deref(), &st.data_dir))
-}
-
+#[cfg(test)]
 /// emoji_src_available 的实际逻辑（单独拆出来便于单测）
 fn src_available_payload(path: &str, name: Option<&str>, data_dir: &Path) -> serde_json::Value {
     let hit = |p: &Path| {
@@ -918,6 +903,7 @@ fn src_available_payload(path: &str, name: Option<&str>, data_dir: &Path) -> ser
 
 /// 下载目录：config.json 的 download_dir，未设置时回落 `<data_dir>/接收文件`
 /// （与 download_file_task 的落盘位置一致）
+#[cfg(test)]
 fn download_dir(data_dir: &Path) -> PathBuf {
     std::fs::read(data_dir.join("config.json"))
         .ok()
@@ -930,12 +916,6 @@ fn download_dir(data_dir: &Path) -> PathBuf {
         .filter(|d| !d.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| data_dir.join("接收文件"))
-}
-
-/// 列出自定义表情（剔除失效项）
-pub async fn list_emojis(st: &SharedState) -> Result<serde_json::Value, String> {
-    let list = load_emojis(&st.data_dir)?;
-    Ok(serde_json::json!({ "emojis": entries_json(&st.data_dir, list) }))
 }
 
 /// 给条目补上绝对路径：前端要拿它调 read_image_data 取缩略图。
@@ -1095,51 +1075,7 @@ pub async fn reorder_emojis(
     Ok(serde_json::json!({ "count": reg.emojis.len() }))
 }
 
-/// 发送自定义表情
-pub async fn send_emoji(
-    ctx: &crate::SharedCtx,
-    key: String,
-    id: String,
-    text: Option<String>,
-) -> Result<serde_json::Value, String> {
-    send_one(&ctx, &key, &id, text.as_deref().unwrap_or("")).await
-}
-
-/// 导出表情包（ids 为空 = 全部）
-pub async fn export_emoji_pack(
-    ids: Vec<String>,
-    dest: String,
-    name: Option<String>,
-    st: &SharedState,
-) -> Result<serde_json::Value, String> {
-    let pack_name = name.unwrap_or_else(|| "表情包".to_string());
-    let n = export_pack(&st.data_dir, &ids, Path::new(&dest), &pack_name)?;
-    Ok(serde_json::json!({ "count": n, "path": dest }))
-}
-
-/// 预览表情包内容（导入前）
-pub async fn inspect_emoji_pack(
-    path: String,
-    st: &SharedState,
-) -> Result<serde_json::Value, String> {
-    let r = inspect_pack(&st.data_dir, Path::new(&path))?;
-    serde_json::to_value(r).map_err(|e| e.to_string())
-}
-
-/// 导入表情包（files 为空 = 全部可导入项）
-pub async fn import_emoji_pack(
-    path: String,
-    files: Option<Vec<String>>,
-    st: &SharedState,
-) -> Result<serde_json::Value, String> {
-    let sel = files.unwrap_or_default();
-    let (n, skipped) = import_pack(&st.data_dir, Path::new(&path), &sel)?;
-    Ok(serde_json::json!({
-        "imported": n,
-        "skipped": skipped.into_iter().map(|(name, reason)| serde_json::json!({ "name": name, "reason": reason })).collect::<Vec<_>>(),
-    }))
-}
-
+#[cfg(test)]
 pub async fn read_image_data(path: String) -> Result<serde_json::Value, String> {
     let ext = std::path::Path::new(&path)
         .extension()

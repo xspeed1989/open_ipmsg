@@ -547,7 +547,8 @@ impl AppState {
     /// 不受 `--log` 影响 —— 偶发问题的现场不会恰好开着调试日志，等用户复现了
     /// 再让他加参数重跑，问题就又不出现了。同一 scope 固定写同一个文件，
     /// 便于用户把 `logs/notify.log` 整份发回来。
-    pub fn diag_scope(&self, scope: &str, detail: &str) {
+    #[cfg(test)]
+    fn diag_scope(&self, scope: &str, detail: &str) {
         scope_log_to(&self.data_dir, scope, detail);
     }
 }
@@ -557,16 +558,19 @@ impl AppState {
 /// 单个 scope 日志的上限：超过就轮转一次（当前 → .log.1），最多两份。
 /// 定这个量级是因为它只为「最近发生了什么」留证据：256KB 够装约几千行通知决策，
 /// 再大就变成给用户塞垃圾。
-pub const SCOPE_LOG_MAX_BYTES: u64 = 256 * 1024;
+#[cfg(test)]
+const SCOPE_LOG_MAX_BYTES: u64 = 256 * 1024;
 
 /// 一行 detail 的上限：诊断行要能被 `grep`/`tail` 一眼看完，也防止把
 /// 一整个 JSON 或很长的错误串灌进文件。超了截断（并标注截断）。
-pub const SCOPE_LOG_MAX_DETAIL_CHARS: usize = 512;
+#[cfg(test)]
+const SCOPE_LOG_MAX_DETAIL_CHARS: usize = 512;
 
 /// 把 scope 名收敛成安全的文件名段：只留小写字母/数字/下划线/减号。
 /// 调用方传的是代码里的常量（notify 等），这里做的是「不信任输入」的下限保护 ——
 /// 万一哪天后端把外部字符串当 scope 传进来，也不能写穿数据目录。
-pub fn sanitize_scope(scope: &str) -> String {
+#[cfg(test)]
+fn sanitize_scope(scope: &str) -> String {
     let s: String = scope
         .to_ascii_lowercase()
         .chars()
@@ -582,7 +586,8 @@ pub fn sanitize_scope(scope: &str) -> String {
 
 /// 写一行分 scope 日志。**失败一律吞掉**：诊断日志是取证手段，不能反过来让
 /// 主流程失败（磁盘满、目录只读、文件被安全软件锁住都属于「没法写」）。
-pub fn scope_log_to(data_dir: &std::path::Path, scope: &str, detail: &str) {
+#[cfg(test)]
+fn scope_log_to(data_dir: &std::path::Path, scope: &str, detail: &str) {
     use std::io::Write;
     // 全局串行：多个线程同时 append 同一个文件时，靠这一把锁保证
     // 「一轮转 + 一写入」不交错（单次 append 本身在 Linux 上也是原子的，
@@ -713,15 +718,6 @@ impl AppState {
             }
         }
         true
-    }
-
-    /// 持久化失败时撤销内存去重占位，让后续 UDP 重投能再次尝试落库。
-    pub fn forget_seen(&self, ip: IpAddr, pkt_no: u32) {
-        let item = (ip, pkt_no);
-        let mut set = self.seen_set.lock().unwrap();
-        set.remove(&item);
-        let mut queue = self.seen_queue.lock().unwrap();
-        queue.retain(|entry| *entry != item);
     }
 
     /* ---------- 端到端加密：本机密钥与对端公钥缓存 ---------- */

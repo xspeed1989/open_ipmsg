@@ -28,6 +28,15 @@ cargo run --locked -- --selftest
 cargo build --release --locked
 ```
 
-可执行文件：`target/release/open-ipmsg`（Windows 为 `.exe`）。安装包见 [Releases](https://github.com/xspeed1989/open_ipmsg/releases)。发布流程使用 cargo-packager 生成安装包；Arch 包可用 `./scripts/build-arch.sh` 本地生成。
+在 Linux 上交叉编译 Windows 可执行文件，需要 MinGW-w64 工具链：
+
+```bash
+rustup target add x86_64-pc-windows-gnu
+cargo build --release --locked --target x86_64-pc-windows-gnu
+```
+
+输出为 `target/x86_64-pc-windows-gnu/release/open-ipmsg.exe`。交叉构建不需要 `fxc.exe`；DirectX shader 源码内嵌在程序中，由目标机的 `d3dcompiler_47.dll` 编译。
+
+原生构建的可执行文件：`target/release/open-ipmsg`（Windows 为 `.exe`）。安装包见 [Releases](https://github.com/xspeed1989/open_ipmsg/releases)。发布流程使用 cargo-packager 生成安装包；Arch 包可用 `./scripts/build-arch.sh` 本地生成。
 
 项目尚未选择许可证；如需分发或修改，请联系维护者。

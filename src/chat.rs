@@ -8,6 +8,18 @@ use serde_json::Value;
 use std::{collections::HashMap, future::Future, sync::Arc};
 use tokio::runtime::Handle;
 
+actions!(open_ipmsg, [SendDraft, DraftNewline]);
+
+pub fn bind_composer_keys(cx: &mut App) {
+    let composer = Some("ChatComposer > Input");
+    cx.bind_keys([
+        KeyBinding::new("enter", SendDraft, composer),
+        KeyBinding::new("ctrl-enter", DraftNewline, composer),
+        KeyBinding::new("shift-enter", DraftNewline, composer),
+        KeyBinding::new("cmd-enter", DraftNewline, composer),
+    ]);
+}
+
 #[derive(Default, Clone)]
 struct Draft {
     clip: Option<String>,
@@ -274,6 +286,11 @@ impl Chat {
                     self.select(k, w, cx)
                 }
             }
+            RefreshUsers => {
+                let net = self.net.clone();
+                self.rt.spawn(async move { net::announce(&net).await });
+            }
+            TrayHint => self.desktop.notify_tray_hint(&self.rt),
             Quit => cx.quit(),
             Shot => crate::shot::start(cx.weak_entity(), self.key.clone(), self.rt.clone(), w, cx),
             Absence(key, text) => {
@@ -770,6 +787,28 @@ impl Chat {
         self.highlighted = None;
         self.finder.update(cx, |i, cx| i.set_value("", w, cx));
     }
+    fn composer_enter(&mut self, newline: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.is_some()
+            || self.picker.is_some()
+            || self.unlock_pkt.is_some()
+            || self.unicode
+        {
+            return;
+        }
+        if self
+            .input
+            .update(cx, |i, cx| i.marked_text_range(w, cx).is_some())
+        {
+            return;
+        }
+        if newline {
+            self.input.update(cx, |i, cx| i.insert("\n", w, cx));
+            cx.notify();
+        } else {
+            self.send(w, cx);
+        }
+    }
+
     fn key_down(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         if self.unlock_pkt.is_some() {
             let k = e.keystroke.key.as_str();
@@ -847,27 +886,6 @@ impl Chat {
                 return;
             }
         }
-        if self.settings.is_none()
-            && self.picker.is_none()
-            && !self.unicode
-            && self.input.focus_handle(cx).is_focused(w)
-            && e.keystroke.key == "enter"
-            && !self
-                .input
-                .update(cx, |i, cx| i.marked_text_range(w, cx).is_some())
-        {
-            if e.keystroke.modifiers.control
-                || e.keystroke.modifiers.platform
-                || e.keystroke.modifiers.shift
-            {
-                self.input.update(cx, |i, cx| i.insert("\n", w, cx));
-            } else {
-                self.send(w, cx);
-            }
-            cx.stop_propagation();
-            w.prevent_default();
-            return;
-        }
         if Keystroke::parse(
             &self
                 .net
@@ -885,36 +903,36 @@ impl Chat {
             cx.stop_propagation();
             return;
         }
-        if self.settings.is_none()
-            && self.picker.is_none()
-            && !self.unicode
-            && !self.key.is_empty()
-            && self.key != BROADCAST
-            && self.input.focus_handle(cx).is_focused(w)
-            && e.keystroke.key == "v"
-            && (e.keystroke.modifiers.control || e.keystroke.modifiers.platform)
+    }
+
+    fn paste_attachment(&mut self, cx: &mut Context<Self>) {
+        if self.settings.is_some()
+            || self.picker.is_some()
+            || self.unicode
+            || self.unlock_pkt.is_some()
+            || self.key.is_empty()
+            || self.key == BROADCAST
         {
-            if let Ok(paths) = arboard::Clipboard::new().and_then(|mut clip| clip.get().file_list())
-            {
-                if !paths.is_empty() {
-                    self.add_paths(&paths, cx);
-                    cx.stop_propagation();
-                    w.prevent_default();
-                    return;
-                }
+            return;
+        }
+        if let Ok(paths) = arboard::Clipboard::new().and_then(|mut clip| clip.get().file_list()) {
+            if !paths.is_empty() {
+                self.add_paths(&paths, cx);
+                cx.stop_propagation();
+                return;
             }
-            if let Some(item) = cx.read_from_clipboard() {
-                for ent in item.entries() {
-                    if let ClipboardEntry::Image(img) = ent {
-                        self.stage_image(self.key.clone(), img, false, cx);
-                        cx.stop_propagation();
-                        w.prevent_default();
-                        break;
-                    }
+        }
+        if let Some(item) = cx.read_from_clipboard() {
+            for entry in item.entries() {
+                if let ClipboardEntry::Image(img) = entry {
+                    self.stage_image(self.key.clone(), img, false, cx);
+                    cx.stop_propagation();
+                    return;
                 }
             }
         }
     }
+
     fn open_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let view =
             cx.new(|cx| crate::settings::Settings::new(self.net.clone(), self.rt.clone(), w, cx));

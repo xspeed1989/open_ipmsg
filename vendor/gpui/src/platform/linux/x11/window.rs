@@ -1319,6 +1319,17 @@ impl PlatformWindow for X11Window {
         self.0.state.borrow().active
     }
 
+    fn is_visible(&self) -> bool {
+        !self.0.state.borrow().hidden
+            && self
+                .0
+                .xcb
+                .get_window_attributes(self.0.x_window)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .is_some_and(|attributes| attributes.map_state == xproto::MapState::VIEWABLE)
+    }
+
     fn is_hovered(&self) -> bool {
         self.0.state.borrow().hovered
     }

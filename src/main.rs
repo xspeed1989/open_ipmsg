@@ -22,6 +22,7 @@ mod state;
 mod stickers;
 mod viewer;
 mod wire;
+#[cfg(target_os = "linux")]
 fn ui_str(lang: &str, zh: &str, en: &str) -> String {
     if lang == "en" { en } else { zh }.into()
 }
@@ -30,6 +31,7 @@ mod emoji;
 mod settings;
 type SharedState = std::sync::Arc<state::AppState>;
 type SharedCtx = std::sync::Arc<net::NetCtx>;
+#[cfg(target_os = "linux")]
 fn file_uri_to_path(uri: &str) -> Option<String> {
     url::Url::parse(uri.trim())
         .ok()?
@@ -138,6 +140,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let handle = rt.handle().clone();
     Application::new().with_assets(skin::Assets).run(move |cx| {
         gpui_component::init(cx);
+        chat::bind_composer_keys(cx);
         skin::install_prompts(cx);
         locale::set(&net.st.config().lang);
         cx.on_window_closed(|cx| {
