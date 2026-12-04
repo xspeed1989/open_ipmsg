@@ -883,6 +883,20 @@ impl PlatformInputHandler {
             .flatten()
     }
 
+    /// 输入法候选窗该贴哪儿：有预编辑就贴预编辑起点，没有就贴光标。
+    ///
+    /// 平台层的 `get_ime_area()` 原来只认「有预编辑文本」，于是「不显示预编辑」的
+    /// 输入法（Rime 默认）永远拿不到坐标，候选窗落到窗口左上角（0.1.26 的回归）。
+    pub(crate) fn cursor_bounds(&mut self) -> Option<Bounds<Pixels>> {
+        if let Some(marked) = self.marked_text_range() {
+            if let Some(bounds) = self.bounds_for_range(marked.start..marked.start) {
+                return Some(bounds);
+            }
+        }
+        let selection = self.selected_text_range(false)?;
+        self.bounds_for_range(selection.range.start..selection.range.start)
+    }
+
     #[cfg_attr(target_os = "windows", allow(dead_code))]
     fn marked_text_range(&mut self) -> Option<Range<usize>> {
         self.cx

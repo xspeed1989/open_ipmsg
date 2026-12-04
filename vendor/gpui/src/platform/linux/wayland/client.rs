@@ -342,7 +342,11 @@ impl WaylandClientStatePtr {
     pub fn update_ime_position(&self, bounds: Bounds<Pixels>) {
         let client = self.get_client();
         let mut state = client.borrow_mut();
-        if state.composing || state.text_input.is_none() || state.pre_edit_text.is_some() {
+        // 注意：这里**不能**因为 `composing` 就早退。输入法在组合过程中同样需要光标矩形，
+        // 否则「不显示预编辑」的输入法（Rime 的默认配置）永远收不到坐标，候选窗会贴在
+        // 窗口左上角（0.1.26 换 GPUI 后的回归）。只有真正有预编辑文本时才跳过 —— 那种
+        // 情况由 Done 事件负责上报。
+        if state.text_input.is_none() || state.pre_edit_text.is_some() {
             return;
         }
 
@@ -1554,6 +1558,17 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                     state.composing = false;
                     drop(state);
                     window.handle_ime(ImeInput::DeleteText);
+                    // 没有预编辑文本（Rime「不显示预编辑」、或只按了键就提交）时也要把
+                    // 光标位置报给输入法，否则候选窗没有落点（见 update_ime_position 的注释）
+                    if let Some(area) = window.get_ime_area() {
+                        text_input.set_cursor_rectangle(
+                            area.origin.x.0 as i32,
+                            area.origin.y.0 as i32,
+                            area.size.width.0 as i32,
+                            area.size.height.0 as i32,
+                        );
+                        text_input.commit();
+                    }
                 }
             }
             _ => {}
