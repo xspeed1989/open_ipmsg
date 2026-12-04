@@ -181,6 +181,9 @@ impl Chat {
         cx: &Context<Self>,
     ) -> AnyElement {
         let p = PathBuf::from(string(f, "path"));
+        let fid = number(f, "id") as u32;
+        // 元素 id 的稳定键：包号在低位之上、附件编号在低位，两者都稳定（不随列表重排变）
+        let element_key = (pkt as usize) << 20 | (fid as usize & 0xfffff);
         let local = p.exists() && !p.as_os_str().is_empty();
         let out = m["dir"] == "out";
         let name = string(f, "name");
@@ -189,8 +192,10 @@ impl Chat {
             .get(&(self.key.clone(), pkt, number(f, "id") as u32));
         if local && (out || f["state"] == "done") && media(&p) {
             let full = p.clone();
+            // id 用「包号 + 附件编号」而不是列表序号：序号会随消息增删/重排变化，
+            // 元素状态（GPUI 里含动画帧下标）就会串到别的图上（真机崩溃正是这么来的）
             return div()
-                .id(("preview", j))
+                .id(("preview", element_key))
                 .flex_none()
                 .mt(px(6.))
                 .max_w(px(266.))
@@ -202,7 +207,7 @@ impl Chat {
                 .cursor_pointer()
                 .child(
                     crate::media::thumbnail(p)
-                        .id(("image", j))
+                        .id(("image", element_key))
                         .rounded(px(4.))
                         .max_w(px(260.))
                         .max_h(px(200.))
