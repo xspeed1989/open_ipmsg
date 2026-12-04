@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# X11 visual regression: English outgoing file cards must fit above the receipt.
+# X11 视觉回归：三张文件卡片和右下角回执应共用同一块绿色背景。
 set -euo pipefail
 bin=$(realpath "${1:-target/release/open-ipmsg}")
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
@@ -30,18 +30,25 @@ xdotool windowmove "$w" 60 40 windowsize "$w" 980 660 windowfocus "$w"
 sleep .5
 xdotool mousemove --window "$w" 126 125; sleep .3; xdotool click 1
 sleep 1
-import -window root -crop 1x400+960+126 +repage -depth 8 rgb:"$HOME/column"
+import -window root -crop 11x400+960+126 +repage -depth 8 rgb:"$HOME/columns"
 python3 - <<'PY'
 import itertools, os
 from pathlib import Path
-rgb = (Path(os.environ['HOME']) / 'column').read_bytes()
-runs = [(c, len(list(g))) for c, g in itertools.groupby(zip(rgb[::3], rgb[1::3], rgb[2::3]))]
+rgb = (Path(os.environ['HOME']) / 'columns').read_bytes()
+rows = [rgb[i:i+33] for i in range(0, len(rgb), 33)]
+runs = [(c, len(list(g))) for c, g in itertools.groupby(tuple(row[:3]) for row in rows)]
 card = (236, 252, 228)
 indices = [i for i, (color, height) in enumerate(runs) if color == card and height > 10]
 assert len(indices) == 3, f'Expected three visible file cards, got {len(indices)}'
 heights = [runs[i][1] for i in indices]
 assert max(heights) - min(heights) <= 1, f'File card heights diverged: {heights}'
-assert any(c == (149, 236, 105) and h >= 5 for c, h in runs[indices[-1]+1:]), 'Last card overflowed the green bubble'
-print('PASS: all three English file cards fit within one bubble')
+# 在锁图标和气泡右侧内边距各取一列，确认图标旁、图标下都还是绿底。
+after_card = sum(h for _, h in runs[:indices[-1] + 1])
+green = bytes((149, 236, 105))
+padding = list(itertools.takewhile(lambda row: row[-3:] == green, rows[after_card:]))
+assert len(padding) >= 20, 'Green bubble ended before the receipt and bottom padding'
+assert any(r < 120 and g < 200 and b < 100 for r, g, b in (row[:3] for row in padding[:-8])), 'Lock was not painted inside the green bubble'
+assert all(row[:3] == green for row in padding[-8:]), 'Missing green padding below the lock'
+print('PASS: all three English file cards leave room for the receipt inside the bubble')
 PY
 X11

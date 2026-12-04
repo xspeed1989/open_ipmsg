@@ -4,7 +4,7 @@ use gpui_component::{
     button::{Button, ButtonVariants},
     h_flex,
     menu::{ContextMenuExt, PopupMenu},
-    v_flex,
+    v_flex, ActiveTheme,
 };
 use std::path::{Path, PathBuf};
 
@@ -642,6 +642,44 @@ impl Chat {
                 bubble = bubble.child(self.attachment(m, f, j, pkt, sk, cx));
             }
         }
+        // 放在气泡内容的末尾，让附件下方的状态行也共享气泡背景和内边距。
+        let meta_color = if out {
+            // 深色绿底需要更高的不透明度，避免小字发灰。
+            sk.own_text
+                .opacity(if cx.theme().is_dark() { 0.95 } else { 0.65 })
+        } else {
+            sk.sub
+        };
+        let stamp = local_time(m)
+            .map(|t| t.format("%H:%M").to_string())
+            .unwrap_or_default();
+        let mut meta = h_flex()
+            .justify_end()
+            .items_center()
+            .gap(px(5.))
+            .mt(px(3.))
+            .text_size(px(10.5))
+            .line_height(px(12.))
+            .text_color(meta_color);
+        if m["secret"] == true || m["locked"] == true {
+            meta = meta.child(format!("🔒 {}", tr("封书")));
+        }
+        if out && key != BROADCAST && m["rcpt"] == true && m["queued"] != true {
+            let status = if m["read"] == true {
+                "已读"
+            } else if m["delivered"] == true {
+                "已送达"
+            } else {
+                "未读"
+            };
+            meta = meta.child(tr(status));
+        }
+        bubble = bubble.child(meta.child(stamp).when(m["enc"] == true, |d| {
+            d.child(glyph("lock-small", 10.).text_color(meta_color))
+                .when(m["sig_ok"] == false, |d| {
+                    d.child(div().text_color(sk.red).child("⚠"))
+                })
+        }));
         let mut col = v_flex()
             .min_w_0()
             .w(max_width)
@@ -766,38 +804,6 @@ impl Chat {
                     .child(note),
             );
         }
-        let stamp = local_time(m)
-            .map(|t| t.format("%H:%M").to_string())
-            .unwrap_or_default();
-        let mut meta = h_flex()
-            .gap(px(5.))
-            .mt(px(3.))
-            .text_size(px(10.5))
-            .line_height(px(12.))
-            .text_color(sk.sub);
-        if m["secret"] == true || m["locked"] == true {
-            meta = meta.child(
-                div()
-                    .text_color(sk.green)
-                    .child(format!("🔒 {}", tr("封书"))),
-            );
-        }
-        if out && key != BROADCAST && m["rcpt"] == true && m["queued"] != true {
-            let (v, c) = if m["read"] == true {
-                ("已读", sk.green)
-            } else if m["delivered"] == true {
-                ("已送达", sk.green.opacity(0.65))
-            } else {
-                ("未读", sk.weak)
-            };
-            meta = meta.child(div().text_color(c).child(tr(v)));
-        }
-        meta = meta.child(stamp).when(m["enc"] == true, |d| {
-            d.child(glyph("lock-small", 10.))
-                .when(m["sig_ok"] == false, |d| {
-                    d.child(div().text_color(sk.red).child("⚠"))
-                })
-        });
         h_flex()
             .relative()
             .items_start()
@@ -816,7 +822,7 @@ impl Chat {
             )
             .when(out, |d| d.flex_row_reverse())
             .child(avatar(&name, seed, 34.).mt(px(2.)))
-            .child(div().id(("bubble", ix)).min_w_0().child(col.child(meta)))
+            .child(div().id(("bubble", ix)).min_w_0().child(col))
             .when(self.selecting && !secret, |d| {
                 d.child(
                     div()
