@@ -1,6 +1,8 @@
 node_modules
 dist/
 /target/
+vendor/gpui/target/
+vendor/gpui/Cargo.lock
 src-tauri/target/
 src-tauri/gen/schemas/
 
