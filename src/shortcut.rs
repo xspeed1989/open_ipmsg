@@ -190,6 +190,14 @@ pub(crate) mod portal {
     const PATH: &str = "/org/freedesktop/portal/desktop";
     const IFACE: &str = "org.freedesktop.portal.GlobalShortcuts";
     const REQ_IFACE: &str = "org.freedesktop.portal.Request";
+    /// host portal 的注册接口（非标准 portal，只用来给进程自报 app id）
+    // 注意：Registry 不是独立的总线名，而是挂在 org.freedesktop.portal.Desktop 上的一个接口
+    // （本机实测：单独调 org.freedesktop.host.portal.Registry 会 ServiceUnknown / not activatable）
+    const HOST_DEST: &str = "org.freedesktop.portal.Desktop";
+    const HOST_PATH: &str = "/org/freedesktop/portal/desktop";
+    const HOST_IFACE: &str = "org.freedesktop.host.portal.Registry";
+    /// 本应用的 app id（与 desktop 文件、D-Bus 名一致）
+    const APP_ID: &str = "io.github.open-ipmsg.app";
 
     /// Activated 信号体：(session_handle o, shortcut_id s, timestamp t, options a{sv})。
     /// 第一个参数必须是 OwnedObjectPath —— portal 发的是 (osta{sv})，写成 String 会
@@ -225,8 +233,30 @@ pub(crate) mod portal {
 
     /// CreateSession → BindShortcuts（一次传多条），返回**建会话用的那条连接**：
     /// 调用方一直持有它，session 与 KDE 侧的绑定才不会被回收（见 bind_and_listen 的注释）。
+    /// 向 host portal 自报 app id。
+    ///
+    /// xdg-desktop-portal 的 GlobalShortcuts 要求调用方有 app id，而 app id 平时是由
+    /// 启动它的 systemd scope（`app-<id>-*.scope`）提供的。直接用 exec 启动时没有
+    /// 那个 scope，门户会拒绝 CreateSession：
+    ///   org.freedesktop.portal.Error.NotAllowed: An app id is required
+    /// 这里在同一条连接上先 Register，门户之后就把这个进程当成 io.github.open-ipmsg.app。
+    /// 失败不打紧（老版本门户没这个接口），照原流程继续，错误由 CreateSession 报出来。
+    fn register_app_id(conn: &Connection) {
+        let result = (|| -> zbus::Result<()> {
+            let proxy = Proxy::new(conn, HOST_DEST, HOST_PATH, HOST_IFACE)?;
+            let mut opts: HashMap<&str, Value> = HashMap::new();
+            proxy.call::<_, _, ()>("Register", &(APP_ID, opts))?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => oim_log!("[hotkey] 已向 host portal 自报 app id：{APP_ID}"),
+            Err(e) => oim_log!("[hotkey] 自报 app id 失败（继续走原流程）：{e}"),
+        }
+    }
+
     fn bind_inner(bindings: &[Binding]) -> Result<Connection, String> {
         let conn = Connection::session().map_err(|e| format!("无法连接会话总线: {e}"))?;
+        register_app_id(&conn);
         let gs = Proxy::new(&conn, DEST, PATH, IFACE).map_err(|e| e.to_string())?;
 
         // 1) 建会话（先订阅 Response 再调用）
