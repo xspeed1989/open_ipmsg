@@ -759,9 +759,8 @@ impl WaylandWindowStatePtr {
         let mut bounds: Option<Bounds<Pixels>> = None;
         if let Some(mut input_handler) = state.input_handler.take() {
             drop(state);
-            if let Some(selection) = input_handler.marked_text_range() {
-                bounds = input_handler.bounds_for_range(selection.start..selection.start);
-            }
+            // 有预编辑贴预编辑、没有就贴光标（Rime「不显示预编辑」也能拿到落点）
+            bounds = input_handler.cursor_bounds();
             self.state.borrow_mut().input_handler = Some(input_handler);
         }
         bounds
