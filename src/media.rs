@@ -69,6 +69,31 @@ pub fn thumbnail(path: PathBuf) -> Img {
 }
 #[cfg(test)]
 mod tests {
+    /// 回归：GPUI 的动画帧下标是按元素 id 持久化的，同一 id 换了张数更少的图时会越界
+    /// （真机崩溃日志：31 帧的图读到下标 44，panic 在 RenderImage::size/delay）。
+    /// vendor/gpui 已改成「越界退回第一帧」，这里钉住它不会 panic。
+    #[test]
+    fn render_image_out_of_range_frame_does_not_panic() {
+        use image::{Delay, Frame, RgbaImage};
+        let one = || {
+            Frame::from_parts(
+                RgbaImage::new(4, 2),
+                0,
+                0,
+                Delay::from_numer_denom_ms(100, 1),
+            )
+        };
+        let im = gpui::RenderImage::new(vec![one(); 31]);
+        assert_eq!(im.frame_count(), 31);
+        assert_eq!(im.size(44), im.size(0));
+        assert_eq!(im.delay(44), im.delay(0));
+        let empty = gpui::RenderImage::new(Vec::<Frame>::new());
+        assert_eq!(empty.frame_count(), 0);
+        // 空图也不 panic
+        let _ = empty.size(0);
+        let _ = empty.delay(0);
+    }
+
     #[test]
     #[ignore = "requires ffmpeg on PATH"]
     fn webm_preview() {

@@ -312,6 +312,12 @@ impl Element for Img {
                         Some(Ok(data)) => {
                             if let Some(state) = &mut state {
                                 let frame_count = data.frame_count();
+                                // 元素 id 复用但换了图（张数变少）时，持久化的下标可能越界：
+                                // 真机崩溃就是「31 帧的图读到下标 44」。这里先收回第一帧，
+                                // 别让后面的 delay()/size() 拿着旧下标去索引。
+                                if frame_count > 0 && state.frame_index >= frame_count {
+                                    state.frame_index = 0;
+                                }
                                 if frame_count > 1 {
                                     let current_time = Instant::now();
                                     if let Some(last_frame_time) = state.last_frame_time {

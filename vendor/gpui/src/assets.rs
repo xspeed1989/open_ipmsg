@@ -74,10 +74,25 @@ impl RenderImage {
             .map(|frame| frame.buffer().as_raw().as_slice())
     }
 
+    /// 取一帧，越界就退回第一帧（Open IPMsg 补丁）。
+    ///
+    /// 为什么不在调用方保证：`ImgState::frame_index` 是**按元素 id 持久化**的，
+    /// 同一个 id 换了图片（张数变少）时它可能还停在旧的下标上（真机崩溃就
+    /// 是「31 帧的图读到下标 44」）。渲染层不该因此 panic —— 退回第一帧、
+    /// 下一帧自然收敛。空数据返回 None。
+    fn frame_or_first(&self, frame_index: usize) -> Option<&Frame> {
+        self.data.get(frame_index).or_else(|| self.data.first())
+    }
+
     /// Get the size of this image, in pixels.
     pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
-        let (width, height) = self.data[frame_index].buffer().dimensions();
-        size(width.into(), height.into())
+        match self.frame_or_first(frame_index) {
+            Some(frame) => {
+                let (width, height) = frame.buffer().dimensions();
+                size(width.into(), height.into())
+            }
+            None => size(DevicePixels(0), DevicePixels(0)),
+        }
     }
 
     /// Get the size of this image, in pixels for display, adjusted for the scale factor.
@@ -86,9 +101,12 @@ impl RenderImage {
             .map(|v| (v.0 as f32 / self.scale_factor).into())
     }
 
-    /// Get the delay of this frame from the previous
+    /// Get the delay of this frame from the previous（越界退回第一帧，同 `size`）
     pub fn delay(&self, frame_index: usize) -> Delay {
-        self.data[frame_index].delay()
+        match self.frame_or_first(frame_index) {
+            Some(frame) => frame.delay(),
+            None => Delay::from_numer_denom_ms(100, 1),
+        }
     }
 
     /// Get the number of frames for this image.
@@ -105,3 +123,4 @@ impl fmt::Debug for RenderImage {
             .finish()
     }
 }
+
