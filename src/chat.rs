@@ -82,6 +82,9 @@ pub struct Chat {
     stickers: Option<Entity<crate::stickers::Stickers>>,
     self_seed: String,
     highlighted: Option<(bool, u32)>,
+    text_selection: Option<message::TextSelection>,
+    text_focus: FocusHandle,
+    _text_escape: Subscription,
     unicode: bool,
     selecting: bool,
     unlock_pkt: Option<u32>,
@@ -183,6 +186,8 @@ impl Chat {
         cx.observe_window_activation(w, |s, w, cx| {
             if w.is_window_active() {
                 s.refresh(w, cx)
+            } else {
+                s.clear_text_selection(cx);
             }
         })
         .detach();
@@ -205,6 +210,18 @@ impl Chat {
             }
         })
         .detach();
+        let chat_view = cx.entity().downgrade();
+        let chat_window = w.window_handle().window_id();
+        // 菜单会先消费 Esc；提前清掉选区，但仍让菜单正常关闭。
+        let text_escape = cx.intercept_keystrokes(move |e, w, cx| {
+            if e.keystroke.key == "escape" && w.window_handle().window_id() == chat_window {
+                let _ = chat_view.update(cx, |s, cx| {
+                    if !s.text_focus.is_focused(w) {
+                        s.clear_text_selection(cx);
+                    }
+                });
+            }
+        });
         let first_run = net.st.config().nickname.trim().is_empty();
         let mut chat = Self {
             limit: 300,
@@ -239,6 +256,9 @@ impl Chat {
             emoji_scroll: ScrollHandle::new(),
             search_epoch: 0,
             highlighted: None,
+            text_selection: None,
+            text_focus: cx.focus_handle(),
+            _text_escape: text_escape,
             self_seed: format!(
                 "self-{}",
                 hostname::get().unwrap_or_default().to_string_lossy()
@@ -371,6 +391,13 @@ impl Chat {
         if !self.key.is_empty() {
             self.messages = st.history.read_history(&self.key, self.limit);
         }
+        if self
+            .text_selection
+            .as_ref()
+            .is_some_and(|selection| !self.messages.iter().any(|m| selection.matches(m)))
+        {
+            self.text_selection = None;
+        }
         let unread = self.contacts.iter().map(|c| u64::from(c.unread)).sum();
         self.desktop.update_unread(unread, w);
         if follow && self.messages.last().and_then(|m| m["pkt"].as_u64()) != old_tail {
@@ -413,6 +440,7 @@ impl Chat {
         self.drafts.entry(self.key.clone()).or_default().text =
             self.input.read(cx).value().to_string();
         self.limit = 300;
+        self.text_selection = None;
         self.key = key;
         self.close_find(w, cx);
         self.settings = None;
@@ -469,6 +497,7 @@ impl Chat {
         if text.trim().is_empty() && d.paths.is_empty() {
             return;
         }
+        self.text_selection = None;
         self.sending = true;
         self.status.clear();
         cx.notify();
@@ -665,6 +694,7 @@ impl Chat {
         let Some(Recipients { draft: d, keys, .. }) = self.picker.take() else {
             return;
         };
+        self.text_selection = None;
         let n = self.net.clone();
         self.job(
             async move {
@@ -810,6 +840,41 @@ impl Chat {
     }
 
     fn key_down(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        let key = &e.keystroke;
+        if key.key == "escape" && self.clear_text_selection(cx) {
+            cx.stop_propagation();
+            w.prevent_default();
+            return;
+        }
+        let mods = key.modifiers;
+        if mods.shift
+            && !mods.control
+            && !mods.platform
+            && !mods.alt
+            && self.text_focus.is_focused(w)
+            && self
+                .text_selection
+                .as_mut()
+                .is_some_and(|s| s.extend(&key.key))
+        {
+            cx.notify();
+            cx.stop_propagation();
+            w.prevent_default();
+            return;
+        }
+        if key.key == "c"
+            && (mods.control || mods.platform)
+            && !mods.alt
+            && !mods.shift
+            && self.text_focus.is_focused(w)
+        {
+            if let Some(text) = self.text_selection.as_ref().and_then(|s| s.selected_text()) {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+                cx.stop_propagation();
+                w.prevent_default();
+                return;
+            }
+        }
         if self.unlock_pkt.is_some() {
             let k = e.keystroke.key.as_str();
             if k == "escape"

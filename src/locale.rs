@@ -50,6 +50,7 @@ pub fn tr(s: &'static str) -> &'static str {
         "分组" => "Group",
         "封书" => "Sealed",
         "复制" => "Copy",
+        "复制选中内容" => "Copy Selected Text",
         "改名" => "Rename",
         "跟随系统" => "System",
         "关闭" => "Off",
