@@ -1298,6 +1298,8 @@ impl Render for Chat {
             .text_color(sk.text)
             .text_size(px(14.))
             .line_height(relative(1.4))
+            .track_focus(&self.text_focus)
+            .child(self.text_selection_events(cx))
             .capture_key_down(cx.listener(|s, e, w, cx| s.key_down(e, w, cx)))
             .capture_action(cx.listener(|s, _: &gpui_component::input::Search, w, cx| {
                 if s.settings.is_none()

@@ -6,7 +6,110 @@ use gpui_component::{
     menu::{ContextMenuExt, PopupMenu},
     v_flex,
 };
-use std::path::{Path, PathBuf};
+use std::{
+    cell::RefCell,
+    ops::Range,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
+
+pub(super) struct TextSelection {
+    row: (bool, u32, u64),
+    body: SharedString,
+    anchor: usize,
+    end: usize,
+    dragging: bool,
+    vertical_goal: Option<Point<Pixels>>,
+    layout: Rc<RefCell<TextLayout>>,
+}
+
+fn text_row(m: &Value) -> (bool, u32, u64) {
+    (m["dir"] == "out", number(m, "pkt") as u32, number(m, "ts"))
+}
+
+// GPUI 返回 UTF-8 字节下标；反向拖动也要按正文顺序复制。
+fn selection_range(text: &str, a: usize, b: usize) -> Option<Range<usize>> {
+    (a != b && text.is_char_boundary(a) && text.is_char_boundary(b)).then(|| a.min(b)..a.max(b))
+}
+
+fn step_character(text: &str, index: usize, right: bool) -> usize {
+    if right {
+        index + text[index..].chars().next().map_or(0, char::len_utf8)
+    } else {
+        text[..index]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(i, _)| i)
+    }
+}
+
+impl TextSelection {
+    pub(super) fn extend(&mut self, key: &str) -> bool {
+        if self.dragging {
+            return false;
+        }
+        match key {
+            "left" | "right" => {
+                self.vertical_goal = None;
+                self.end = step_character(&self.body, self.end, key == "right");
+            }
+            "up" | "down" => {
+                let layout = self.layout.borrow();
+                let bounds = layout.bounds();
+                let line = layout.line_height();
+                // 保留目标列和视觉行：短行或软换行的字节下标不一定能还原鼠标位置。
+                let Some(goal) = self.vertical_goal.or_else(|| {
+                    layout
+                        .position_for_index(self.end)
+                        .map(|p| p - bounds.origin)
+                }) else {
+                    return true;
+                };
+                let y = if key == "up" {
+                    goal.y - line
+                } else {
+                    goal.y + line
+                };
+                if y < px(0.) {
+                    self.end = 0;
+                } else if y >= bounds.size.height {
+                    self.end = self.body.len();
+                } else {
+                    self.vertical_goal = Some(point(goal.x, y));
+                    self.end = text_index(&layout, bounds.origin + point(goal.x, y + line / 2.));
+                    return true;
+                }
+                self.vertical_goal = None;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub(super) fn matches(&self, m: &Value) -> bool {
+        self.row == text_row(m)
+            && m["recalled"] != true
+            && m["key_rotated"] != true
+            && !sealed(m)
+            && self.body.as_ref() == split_delayed(m["text"].as_str().unwrap_or("")).0
+    }
+
+    fn range(&self) -> Option<Range<usize>> {
+        selection_range(&self.body, self.anchor, self.end)
+    }
+
+    pub(super) fn selected_text(&self) -> Option<&str> {
+        self.body.get(self.range()?)
+    }
+}
+
+fn text_index(layout: &TextLayout, position: Point<Pixels>) -> usize {
+    if position.y >= layout.bounds().bottom() {
+        layout.len()
+    } else {
+        layout.index_for_position(position).unwrap_or_else(|i| i)
+    }
+}
 
 pub(super) fn media(p: &Path) -> bool {
     p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
@@ -56,6 +159,27 @@ fn split_delayed(text: &str) -> (&str, Option<&str>) {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn selection_uses_utf8_byte_boundaries() {
+        let text = "甲中文\nABC123乙";
+        let slice = |a, b| super::selection_range(text, a, b).and_then(|r| text.get(r));
+        assert_eq!(slice(3, 9), Some("中文"));
+        assert_eq!(slice(16, 3), Some("中文\nABC123"));
+        assert_eq!(slice(10, 16), Some("ABC123"));
+        assert_eq!(slice(4, 9), None);
+        assert_eq!(slice(3, 3), None);
+        assert_eq!(slice(3, 20), None);
+    }
+
+    #[test]
+    fn shift_arrow_steps_over_utf8_characters() {
+        let text = "甲A🙂";
+        let step = |index, right| super::step_character(text, index, right);
+        assert_eq!([step(0, true), step(3, true), step(4, true)], [3, 4, 8]);
+        assert_eq!([step(8, false), step(4, false), step(3, false)], [4, 3, 0]);
+        assert_eq!([step(0, false), step(8, true)], [0, 8]);
+    }
+
     #[test]
     fn delayed_note_is_a_suffix() {
         let s = "正文\n----\n(IPMsg Delayed Send: 08/22 15:02 )";
@@ -117,7 +241,72 @@ fn tail(out: bool, color: Hsla) -> impl IntoElement {
     .when(!out, |d| d.left(px(-5.)))
 }
 impl Chat {
-    fn marked(&self, text: &str, sk: Skin) -> StyledText {
+    pub(super) fn clear_text_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let cleared = self.text_selection.take().is_some();
+        if cleared {
+            cx.notify();
+        }
+        cleared
+    }
+
+    pub(super) fn text_selection_events(&self, cx: &Context<Self>) -> impl IntoElement {
+        let down = cx.listener(|s, e: &MouseDownEvent, _, cx| {
+            if e.button == MouseButton::Left {
+                s.clear_text_selection(cx);
+            }
+        });
+        let moved = cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+            if e.pressed_button != Some(MouseButton::Left) {
+                s.finish_text_drag(None, cx);
+            } else if let Some(selection) = s.text_selection.as_mut().filter(|s| s.dragging) {
+                let end = text_index(&selection.layout.borrow(), e.position);
+                if end != selection.end {
+                    selection.end = end;
+                    cx.notify();
+                }
+            }
+        });
+        let up = cx.listener(|s, e: &MouseUpEvent, _, cx| {
+            if e.button == MouseButton::Left {
+                s.finish_text_drag(Some(e.position), cx);
+            }
+        });
+        // 用窗口捕获阶段处理拖动：移出正文或在其它控件上松手也能结束。
+        canvas(
+            |_, _, _| (),
+            move |_, _, w, _| {
+                w.on_mouse_event(move |e, phase, w, cx| {
+                    if phase.capture() {
+                        down(e, w, cx);
+                    }
+                });
+                w.on_mouse_event(move |e, phase, w, cx| {
+                    if phase.capture() {
+                        moved(e, w, cx);
+                    }
+                });
+                w.on_mouse_event(move |e, phase, w, cx| {
+                    if phase.capture() {
+                        up(e, w, cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+    }
+
+    fn finish_text_drag(&mut self, position: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        if let Some(selection) = self.text_selection.as_mut().filter(|s| s.dragging) {
+            if let Some(position) = position {
+                selection.end = text_index(&selection.layout.borrow(), position);
+            }
+            selection.dragging = false;
+            // 单击也保留不可见的锚点，供 Shift+方向键开始选择。
+            cx.notify();
+        }
+    }
+
+    fn marked(&self, text: SharedString, sk: Skin, selection: Option<Range<usize>>) -> StyledText {
         let style = HighlightStyle {
             background_color: Some(
                 if sk.text.l > 0.5 {
@@ -130,11 +319,75 @@ impl Chat {
             color: Some(sk.text),
             ..Default::default()
         };
-        StyledText::new(text.to_owned()).with_highlights(
-            self.pattern
-                .iter()
-                .flat_map(|r| r.find_iter(text))
-                .map(|m| (m.range(), style)),
+        let search = self.pattern.iter().flat_map(|r| r.find_iter(&text));
+        let styled = StyledText::new(text.clone());
+        let Some(selection) = selection else {
+            return styled.with_highlights(search.map(|m| (m.range(), style)));
+        };
+        let selected = HighlightStyle {
+            background_color: Some(sk.link.opacity(0.35)),
+            ..Default::default()
+        };
+        // 搜索命中与选区重叠时仅替换背景，保留原来的文字样式。
+        let search = search.flat_map(|m| {
+            let (start, end) = (m.start(), m.end());
+            let a = selection.start.clamp(start, end);
+            let b = selection.end.clamp(start, end);
+            [
+                (start..a, style),
+                (
+                    a..b,
+                    HighlightStyle {
+                        background_color: None,
+                        ..style
+                    },
+                ),
+                (b..end, style),
+            ]
+        });
+        styled.with_highlights(combine_highlights(
+            search.collect::<Vec<_>>(),
+            [(selection, selected)],
+        ))
+    }
+
+    fn selectable_body(&self, m: &Value, body: &str, sk: Skin, cx: &Context<Self>) -> Div {
+        let body = SharedString::from(body.to_owned());
+        let selection = self.text_selection.as_ref().filter(|s| s.matches(m));
+        let styled = self.marked(body.clone(), sk, selection.and_then(TextSelection::range));
+        let layout = styled.layout().clone();
+        let mut element = div().relative().child(styled);
+        if self.selecting {
+            return element;
+        }
+        if let Some(s) = selection {
+            let (current, layout) = (s.layout.clone(), layout.clone());
+            // 布局随滚动和换行改变；只把已绘制的新布局交给窗口拖动监听器。
+            element = element.child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, _, _| *current.borrow_mut() = layout,
+                )
+                .absolute(),
+            );
+        }
+        let row = text_row(m);
+        element.cursor(CursorStyle::IBeam).on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                let anchor = text_index(&layout, e.position);
+                s.text_selection = Some(TextSelection {
+                    row,
+                    body: body.clone(),
+                    anchor,
+                    end: anchor,
+                    dragging: true,
+                    vertical_goal: None,
+                    layout: Rc::new(RefCell::new(layout.clone())),
+                });
+                w.focus(&s.text_focus);
+                cx.notify();
+            }),
         )
     }
     fn download(&self, key: String, pkt: u32, f: Value, cx: &mut Context<Self>) {
@@ -342,7 +595,7 @@ impl Chat {
                             .truncate()
                             .text_size(px(13.))
                             .line_height(px(20.15))
-                            .child(self.marked(&name, sk)),
+                            .child(self.marked(name.into(), sk, None)),
                     )
                     .child(sub),
             )
@@ -633,7 +886,7 @@ impl Chat {
                         )
                     });
             } else if !body.is_empty() {
-                bubble = bubble.child(div().child(self.marked(body, sk)));
+                bubble = bubble.child(self.selectable_body(m, body, sk, cx));
             }
             let attachments = files(m);
             if attachments.iter().any(|f| {
@@ -677,19 +930,35 @@ impl Chat {
             );
             let view = cx.weak_entity();
             let k = key.clone();
+            let selected = self.text_selection.as_ref().filter(|s| s.matches(m));
+            let selected_copy = selected
+                .and_then(TextSelection::selected_text)
+                .map(str::to_owned);
+            if selected.is_some() {
+                bubble = bubble.on_mouse_down_out(cx.listener(|s, e: &MouseDownEvent, _, cx| {
+                    if e.button == MouseButton::Right {
+                        s.clear_text_selection(cx);
+                    }
+                }));
+            }
             col = col.child(bubble.context_menu(move |menu, w, cx| {
                 let mut menu = menu.min_w(px(94.));
-                let copy = if text.is_empty() {
-                    items
-                        .iter()
-                        .map(|f| string(f, "name"))
-                        .collect::<Vec<_>>()
-                        .join("\n")
+                let (label, copy) = if let Some(selected) = &selected_copy {
+                    ("复制选中内容", selected.clone())
+                } else if text.is_empty() {
+                    (
+                        "复制",
+                        items
+                            .iter()
+                            .map(|f| string(f, "name"))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    )
                 } else {
-                    text.clone()
+                    ("复制", text.clone())
                 };
                 if !copy.is_empty() {
-                    menu = menu.item(menu_action("复制", view.clone(), move |_, _, cx| {
+                    menu = menu.item(menu_action(label, view.clone(), move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
                     }));
                 }
