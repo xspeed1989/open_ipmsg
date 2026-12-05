@@ -216,6 +216,8 @@ pub(crate) struct WaylandClientState {
     data_device: Option<wl_data_device::WlDataDevice>,
     primary_selection: Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
     text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
+    ime_surface: Option<ObjectId>,
+    ime_rectangle: Option<Bounds<i32>>,
     pre_edit_text: Option<String>,
     ime_pre_edit: Option<String>,
     composing: bool,
@@ -307,57 +309,55 @@ impl WaylandClientStatePtr {
     pub fn enable_ime(&self) {
         let client = self.get_client();
         let mut state = client.borrow_mut();
-        let Some(mut text_input) = state.text_input.take() else {
+        let Some(text_input) = state.text_input.clone() else {
             return;
         };
+        let Some(surface) = state.ime_surface.clone() else {
+            return;
+        };
+        let window = state.keyboard_focused_window.clone();
+        drop(state);
 
         text_input.enable();
         text_input.set_content_type(ContentHint::None, ContentPurpose::Normal);
-        if let Some(window) = state.keyboard_focused_window.clone() {
-            drop(state);
-            if let Some(area) = window.get_ime_area() {
-                text_input.set_cursor_rectangle(
-                    area.origin.x.0 as i32,
-                    area.origin.y.0 as i32,
-                    area.size.width.0 as i32,
-                    area.size.height.0 as i32,
-                );
-            }
-            state = client.borrow_mut();
+        let area = window
+            .filter(|window| window.surface().id() == surface)
+            .and_then(|window| window.get_ime_area());
+        state = client.borrow_mut();
+        state.ime_rectangle = None;
+        if let Some(area) = area {
+            state.set_ime_rectangle(&text_input, area);
         }
         text_input.commit();
-        state.text_input = Some(text_input);
     }
 
     pub fn disable_ime(&self) {
         let client = self.get_client();
         let mut state = client.borrow_mut();
         state.composing = false;
+        state.ime_surface = None;
+        state.ime_rectangle = None;
         if let Some(text_input) = &state.text_input {
             text_input.disable();
             text_input.commit();
         }
     }
 
-    pub fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+    pub fn has_ime_focus(&self, surface: &ObjectId) -> bool {
+        self.get_client().borrow().ime_surface.as_ref() == Some(surface)
+    }
+
+    pub fn update_ime_position(&self, surface: &ObjectId, bounds: Bounds<Pixels>) {
         let client = self.get_client();
         let mut state = client.borrow_mut();
-        // 注意：这里**不能**因为 `composing` 就早退。输入法在组合过程中同样需要光标矩形，
-        // 否则「不显示预编辑」的输入法（Rime 的默认配置）永远收不到坐标，候选窗会贴在
-        // 窗口左上角（0.1.26 换 GPUI 后的回归）。只有真正有预编辑文本时才跳过 —— 那种
-        // 情况由 Done 事件负责上报。
-        if state.text_input.is_none() || state.pre_edit_text.is_some() {
+        if state.ime_surface.as_ref() != Some(surface) {
             return;
         }
-
-        let text_input = state.text_input.as_ref().unwrap();
-        text_input.set_cursor_rectangle(
-            bounds.origin.x.0 as i32,
-            bounds.origin.y.0 as i32,
-            bounds.size.width.0 as i32,
-            bounds.size.height.0 as i32,
-        );
-        text_input.commit();
+        if let Some(text_input) = state.text_input.clone() {
+            if state.set_ime_rectangle(&text_input, bounds) {
+                text_input.commit();
+            }
+        }
     }
 
     pub fn handle_keyboard_layout_change(&self) {
@@ -590,6 +590,8 @@ impl WaylandClient {
             data_device,
             primary_selection,
             text_input: None,
+            ime_surface: None,
+            ime_rectangle: None,
             pre_edit_text: None,
             ime_pre_edit: None,
             composing: false,
@@ -1485,10 +1487,31 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
     }
 }
 
+impl WaylandClientState {
+    fn set_ime_rectangle(
+        &mut self,
+        text_input: &zwp_text_input_v3::ZwpTextInputV3,
+        bounds: Bounds<Pixels>,
+    ) -> bool {
+        let rectangle = bounds.map(|px| px.0 as i32);
+        if self.ime_rectangle == Some(rectangle) {
+            return false;
+        }
+        self.ime_rectangle = Some(rectangle);
+        text_input.set_cursor_rectangle(
+            rectangle.origin.x,
+            rectangle.origin.y,
+            rectangle.size.width,
+            rectangle.size.height,
+        );
+        true
+    }
+}
+
 impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
-        text_input: &zwp_text_input_v3::ZwpTextInputV3,
+        _: &zwp_text_input_v3::ZwpTextInputV3,
         event: <zwp_text_input_v3::ZwpTextInputV3 as Proxy>::Event,
         _: &(),
         _: &Connection,
@@ -1497,7 +1520,8 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
         let client = this.get_client();
         let mut state = client.borrow_mut();
         match event {
-            zwp_text_input_v3::Event::Enter { .. } => {
+            zwp_text_input_v3::Event::Enter { surface } => {
+                state.ime_surface = Some(surface.id());
                 drop(state);
                 this.enable_ime();
             }
@@ -1533,9 +1557,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                 state.composing = true;
                 state.ime_pre_edit = text;
             }
-            zwp_text_input_v3::Event::Done { serial } => {
-                let last_serial = state.serial_tracker.get(SerialKind::InputMethod);
-                state.serial_tracker.update(SerialKind::InputMethod, serial);
+            zwp_text_input_v3::Event::Done { .. } => {
                 let Some(window) = state.keyboard_focused_window.clone() else {
                     return;
                 };
@@ -1543,32 +1565,10 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                 if let Some(text) = state.ime_pre_edit.take() {
                     drop(state);
                     window.handle_ime(ImeInput::SetMarkedText(text));
-                    if let Some(area) = window.get_ime_area() {
-                        text_input.set_cursor_rectangle(
-                            area.origin.x.0 as i32,
-                            area.origin.y.0 as i32,
-                            area.size.width.0 as i32,
-                            area.size.height.0 as i32,
-                        );
-                        if last_serial == serial {
-                            text_input.commit();
-                        }
-                    }
                 } else {
                     state.composing = false;
                     drop(state);
                     window.handle_ime(ImeInput::DeleteText);
-                    // 没有预编辑文本（Rime「不显示预编辑」、或只按了键就提交）时也要把
-                    // 光标位置报给输入法，否则候选窗没有落点（见 update_ime_position 的注释）
-                    if let Some(area) = window.get_ime_area() {
-                        text_input.set_cursor_rectangle(
-                            area.origin.x.0 as i32,
-                            area.origin.y.0 as i32,
-                            area.size.width.0 as i32,
-                            area.size.height.0 as i32,
-                        );
-                        text_input.commit();
-                    }
                 }
             }
             _ => {}

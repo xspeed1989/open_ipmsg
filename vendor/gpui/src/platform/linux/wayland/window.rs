@@ -1264,9 +1264,16 @@ impl PlatformWindow for WaylandWindow {
         }
     }
 
+    fn needs_ime_position_after_draw(&self) -> bool {
+        let state = self.borrow();
+        state.client.has_ime_focus(&state.shell.surface.id())
+    }
+
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
         let state = self.borrow();
-        state.client.update_ime_position(bounds);
+        state
+            .client
+            .update_ime_position(&state.shell.surface.id(), bounds);
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {

@@ -1942,8 +1942,14 @@ impl Window {
 
         // Register requested input handler with the platform window.
         if let Some(input_handler) = self.next_frame.input_handlers.pop() {
-            self.platform_window
-                .set_input_handler(input_handler.unwrap());
+            let mut input_handler = input_handler.unwrap();
+            // The first focused editor may not exist yet when Wayland enables the IME.
+            if self.platform_window.needs_ime_position_after_draw() {
+                if let Some(bounds) = input_handler.cursor_bounds_in(self, cx) {
+                    self.platform_window.update_ime_position(bounds);
+                }
+            }
+            self.platform_window.set_input_handler(input_handler);
         }
 
         self.layout_engine.as_mut().unwrap().clear();

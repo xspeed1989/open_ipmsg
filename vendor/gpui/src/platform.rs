@@ -554,6 +554,10 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_client_inset(&self, _inset: Pixels) {}
     fn gpu_specs(&self) -> Option<GpuSpecs>;
 
+    fn needs_ime_position_after_draw(&self) -> bool {
+        false
+    }
+
     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
 
     #[cfg(any(test, feature = "test-support"))]
@@ -888,13 +892,37 @@ impl PlatformInputHandler {
     /// 平台层的 `get_ime_area()` 原来只认「有预编辑文本」，于是「不显示预编辑」的
     /// 输入法（Rime 默认）永远拿不到坐标，候选窗落到窗口左上角（0.1.26 的回归）。
     pub(crate) fn cursor_bounds(&mut self) -> Option<Bounds<Pixels>> {
-        if let Some(marked) = self.marked_text_range() {
-            if let Some(bounds) = self.bounds_for_range(marked.start..marked.start) {
+        self.cx
+            .update(|window, cx| Self::cursor_bounds_for(self.handler.as_mut(), window, cx))
+            .ok()
+            .flatten()
+    }
+
+    pub(crate) fn cursor_bounds_in(
+        &mut self,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Bounds<Pixels>> {
+        Self::cursor_bounds_for(self.handler.as_mut(), window, cx)
+    }
+
+    fn cursor_bounds_for(
+        handler: &mut dyn InputHandler,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Bounds<Pixels>> {
+        if let Some(marked) = handler.marked_text_range(window, cx) {
+            if let Some(bounds) = handler.bounds_for_range(marked.start..marked.start, window, cx) {
                 return Some(bounds);
             }
         }
-        let selection = self.selected_text_range(false)?;
-        self.bounds_for_range(selection.range.start..selection.range.start)
+        let selection = handler.selected_text_range(false, window, cx)?;
+        let caret = if selection.reversed {
+            selection.range.start
+        } else {
+            selection.range.end
+        };
+        handler.bounds_for_range(caret..caret, window, cx)
     }
 
     #[cfg_attr(target_os = "windows", allow(dead_code))]
