@@ -244,7 +244,7 @@ pub(crate) mod portal {
     fn register_app_id(conn: &Connection) {
         let result = (|| -> zbus::Result<()> {
             let proxy = Proxy::new(conn, HOST_DEST, HOST_PATH, HOST_IFACE)?;
-            let mut opts: HashMap<&str, Value> = HashMap::new();
+            let opts: HashMap<&str, Value> = HashMap::new();
             proxy.call::<_, _, ()>("Register", &(APP_ID, opts))?;
             Ok(())
         })();

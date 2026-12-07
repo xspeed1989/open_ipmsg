@@ -21,9 +21,10 @@ pub(super) struct TextSelection {
     dragging: bool,
     vertical_goal: Option<Point<Pixels>>,
     layout: Rc<RefCell<TextLayout>>,
+    painted: Rc<std::cell::Cell<bool>>,
 }
 
-fn text_row(m: &Value) -> (bool, u32, u64) {
+pub(super) fn text_row(m: &Value) -> (bool, u32, u64) {
     (m["dir"] == "out", number(m, "pkt") as u32, number(m, "ts"))
 }
 
@@ -131,6 +132,11 @@ fn bytes(n: u64) -> String {
 pub(super) fn local_time(m: &Value) -> Option<chrono::DateTime<chrono::Local>> {
     chrono::DateTime::from_timestamp(m["ts"].as_i64()?, 0).map(|t| t.with_timezone(&chrono::Local))
 }
+pub(super) fn separator_day(rows: &[Value], ix: usize) -> Option<chrono::NaiveDate> {
+    let day = |i| rows.get(i).and_then(local_time).map(|t| t.date_naive());
+    day(ix).filter(|date| Some(*date) != day(ix.wrapping_sub(1)))
+}
+
 pub(super) fn day_label(date: chrono::NaiveDate) -> String {
     use chrono::Datelike;
     let today = chrono::Local::now().date_naive();
@@ -250,6 +256,7 @@ impl Chat {
     }
 
     pub(super) fn text_selection_events(&self, cx: &Context<Self>) -> impl IntoElement {
+        let painted = self.text_selection.as_ref().map(|s| s.painted.clone());
         let down = cx.listener(|s, e: &MouseDownEvent, _, cx| {
             if e.button == MouseButton::Left {
                 s.clear_text_selection(cx);
@@ -258,7 +265,11 @@ impl Chat {
         let moved = cx.listener(|s, e: &MouseMoveEvent, _, cx| {
             if e.pressed_button != Some(MouseButton::Left) {
                 s.finish_text_drag(None, cx);
-            } else if let Some(selection) = s.text_selection.as_mut().filter(|s| s.dragging) {
+            } else if let Some(selection) = s
+                .text_selection
+                .as_mut()
+                .filter(|s| s.dragging && s.painted.get())
+            {
                 let end = text_index(&selection.layout.borrow(), e.position);
                 if end != selection.end {
                     selection.end = end;
@@ -275,6 +286,9 @@ impl Chat {
         canvas(
             |_, _, _| (),
             move |_, _, w, _| {
+                if let Some(painted) = painted {
+                    painted.set(false);
+                }
                 w.on_mouse_event(move |e, phase, w, cx| {
                     if phase.capture() {
                         down(e, w, cx);
@@ -297,7 +311,7 @@ impl Chat {
 
     fn finish_text_drag(&mut self, position: Option<Point<Pixels>>, cx: &mut Context<Self>) {
         if let Some(selection) = self.text_selection.as_mut().filter(|s| s.dragging) {
-            if let Some(position) = position {
+            if let Some(position) = position.filter(|_| selection.painted.get()) {
                 selection.end = text_index(&selection.layout.borrow(), position);
             }
             selection.dragging = false;
@@ -361,12 +375,16 @@ impl Chat {
             return element;
         }
         if let Some(s) = selection {
-            let (current, layout) = (s.layout.clone(), layout.clone());
+            let (current, layout, painted) = (s.layout.clone(), layout.clone(), s.painted.clone());
             // 布局随滚动和换行改变；只把已绘制的新布局交给窗口拖动监听器。
             element = element.child(
                 canvas(
                     |_, _, _| (),
-                    move |_, _, _, _| *current.borrow_mut() = layout,
+                    move |_, _, w, _| {
+                        // 行移出裁剪区时保留字节选区，不再用旧屏幕坐标更新端点。
+                        painted.set(w.content_mask().bounds.intersects(&layout.bounds()));
+                        *current.borrow_mut() = layout;
+                    },
                 )
                 .absolute(),
             );
@@ -384,6 +402,7 @@ impl Chat {
                     dragging: true,
                     vertical_goal: None,
                     layout: Rc::new(RefCell::new(layout.clone())),
+                    painted: Rc::new(std::cell::Cell::new(true)),
                 });
                 w.focus(&s.text_focus);
                 cx.notify();

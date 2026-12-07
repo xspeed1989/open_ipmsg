@@ -2,7 +2,9 @@
 use gpui::{prelude::*, *};
 use gpui_component::{
     button::{Button, ButtonVariants},
-    h_flex, v_flex, ActiveTheme, Icon, Theme,
+    h_flex,
+    scroll::ScrollbarHandle,
+    v_flex, ActiveTheme, Icon, Theme,
 };
 use std::borrow::Cow;
 
@@ -466,18 +468,21 @@ pub fn tool(name: &'static str, label: &'static str, s: Skin) -> Button {
 }
 /// A 6px thumb flush with the scrolling surface. Keep the hit test and the paint
 /// on the same bounds, including the last pixel when dragged to the bottom.
-pub fn thumb(handle: &ScrollHandle) -> impl IntoElement {
+pub fn thumb<H: ScrollbarHandle + Clone>(handle: &H) -> impl IntoElement {
     let handle = handle.clone();
     let pre = handle.clone();
     canvas(
         move |b, w, _| {
-            (pre.max_offset().height > px(0.) && b.size.height > px(1.))
+            (pre.content_size().height > b.size.height && b.size.height > px(1.))
                 .then(|| w.insert_hitbox(b, HitboxBehavior::Normal))
         },
         move |b, hit, w, cx| {
             let Some(hit) = hit else { return };
-            let max = handle.max_offset().height;
             let h = b.size.height;
+            let max = handle.content_size().height - h;
+            if max <= px(0.) {
+                return;
+            }
             let length = (h * (h / (h + max))).max(px(12.)).min(h);
             let range = h - length;
             if range <= px(0.) {
@@ -498,7 +503,7 @@ pub fn thumb(handle: &ScrollHandle) -> impl IntoElement {
                 .corner_radii(px(3.)),
             );
             let drag = w.use_keyed_state("thumb-drag", cx, |_, _| None::<Pixels>);
-            let set = move |handle: &ScrollHandle, y: Pixels, offset: Pixels| {
+            let set = move |handle: &H, y: Pixels, offset: Pixels| {
                 handle.set_offset(point(
                     handle.offset().x,
                     -max * ((y - offset - b.top()) / range).clamp(0., 1.),
@@ -516,16 +521,18 @@ pub fn thumb(handle: &ScrollHandle) -> impl IntoElement {
                         length * 0.5
                     };
                     d1.update(cx, |d, _| *d = Some(grab));
+                    h1.start_drag();
                     set(&h1, e.position.y, grab);
                     cx.notify(view);
                     cx.stop_propagation();
                 }
             });
             let d2 = drag.clone();
+            let h2 = handle.clone();
             w.on_mouse_event(move |e: &MouseMoveEvent, _, _, cx| {
                 if let Some(grab) = *d2.read(cx) {
                     if e.dragging() {
-                        set(&handle, e.position.y, grab);
+                        set(&h2, e.position.y, grab);
                         cx.notify(view);
                         cx.stop_propagation();
                     }
@@ -534,6 +541,7 @@ pub fn thumb(handle: &ScrollHandle) -> impl IntoElement {
             w.on_mouse_event(move |e: &MouseUpEvent, _, _, cx| {
                 if e.button == MouseButton::Left && drag.read(cx).is_some() {
                     drag.update(cx, |d, _| *d = None);
+                    handle.end_drag();
                     cx.notify(view);
                 }
             });

@@ -10,6 +10,95 @@ use tokio::runtime::Handle;
 
 actions!(open_ipmsg, [SendDraft, DraftNewline]);
 
+fn update_message_rows(
+    scroll: &ListState,
+    old: &[Value],
+    old_older: bool,
+    new: &[Value],
+    new_older: bool,
+) {
+    let old_count = old.len() + usize::from(old_older);
+    let new_count = new.len() + usize::from(new_older);
+    let unchanged = |a: usize, b: usize| {
+        match (
+            a.checked_sub(usize::from(old_older)),
+            b.checked_sub(usize::from(new_older)),
+        ) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                if old[a] != new[b] {
+                    return false;
+                }
+                // 分隔线属于后一条消息；删除或插入前一行也可能改变它的高度。
+                message::separator_day(old, a) == message::separator_day(new, b)
+            }
+            _ => false,
+        }
+    };
+    let common = old_count.min(new_count);
+    let prefix = (0..common).take_while(|&i| unchanged(i, i)).count();
+    if prefix == old_count && prefix == new_count {
+        return;
+    }
+    let suffix = (1..=common - prefix)
+        .take_while(|&i| unchanged(old_count - i, new_count - i))
+        .count();
+    let removed = prefix..old_count - suffix;
+    let top = scroll.logical_scroll_top();
+    let anchor = removed.contains(&top.item_ix).then(|| {
+        // “加载更早消息”消失时，用原窗口的第一条消息接替它作锚点。
+        let old_index = top.item_ix.saturating_sub(usize::from(old_older));
+        let find = |index| {
+            let id = message::text_row(old.get(index)?);
+            new.iter()
+                .position(|m| message::text_row(m) == id)
+                .map(|i| i + usize::from(new_older))
+        };
+        let same = find(old_index);
+        ListOffset {
+            item_ix: same.or_else(|| find(old_index + 1)).unwrap_or(prefix),
+            offset_in_item: if same.is_some_and(|i| unchanged(top.item_ix, i)) {
+                top.offset_in_item
+            } else {
+                px(0.)
+            },
+        }
+    });
+    // 保留未变行的测量值；如果锚点也被替换，按消息身份找回，而不是沿用旧下标。
+    scroll.splice(removed, new_count - suffix - prefix);
+    if let Some(anchor) = anchor {
+        scroll.scroll_to(anchor);
+    }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn message_anchor_survives_history_changes() {
+    let rows: Vec<_> = (0..5)
+        .map(|pkt| serde_json::json!({"pkt": pkt, "ts": 1}))
+        .collect();
+    let scroll = ListState::new(0, ListAlignment::Top, px(100.));
+    update_message_rows(&scroll, &[], false, &rows[..4], true);
+    scroll.scroll_to(ListOffset {
+        item_ix: 3,
+        offset_in_item: px(17.),
+    });
+    // 窗口已满时，新消息挤掉一条旧消息，但阅读位置保持在同一条消息内。
+    update_message_rows(&scroll, &rows[..4], true, &rows[1..], true);
+    assert_eq!(scroll.logical_scroll_top().item_ix, 2);
+    assert_eq!(scroll.logical_scroll_top().offset_in_item, px(17.));
+    let mut recalled = rows[1..].to_vec();
+    recalled[1]["recalled"] = true.into();
+    update_message_rows(&scroll, &rows[1..], true, &recalled, true);
+    assert_eq!(scroll.logical_scroll_top().item_ix, 2);
+    assert_eq!(scroll.logical_scroll_top().offset_in_item, px(0.));
+    let mut deleted = recalled.clone();
+    deleted.remove(1);
+    update_message_rows(&scroll, &recalled, true, &deleted, false);
+    assert_eq!(scroll.item_count(), 3);
+    assert_eq!(scroll.logical_scroll_top().item_ix, 1);
+}
+
 pub fn bind_composer_keys(cx: &mut App) {
     let composer = Some("ChatComposer > Input");
     cx.bind_keys([
@@ -68,7 +157,8 @@ pub struct Chat {
     drafts: HashMap<String, Draft>,
     sending: bool,
     status: String,
-    scroll: ScrollHandle,
+    scroll: ListState,
+    has_older: bool,
     picker: Option<Recipients>,
     hits: Vec<Value>,
     search_epoch: u64,
@@ -238,7 +328,8 @@ impl Chat {
             drafts: HashMap::new(),
             sending: false,
             status: String::new(),
-            scroll: ScrollHandle::new(),
+            scroll: ListState::new(0, ListAlignment::Top, px(100.)),
+            has_older: false,
             picker: None,
             hits: vec![],
             unicode: false,
@@ -329,10 +420,35 @@ impl Chat {
             }
         }
     }
+    fn scroll_to_row(&self, item_ix: usize) {
+        self.scroll.scroll_to(ListOffset {
+            item_ix,
+            offset_in_item: px(0.),
+        });
+    }
+
+    fn replace_messages(&mut self, messages: Vec<Value>) {
+        let old_tail = self.messages.last().map(message::text_row);
+        let follow = self.scroll.max_offset_for_scrollbar().height
+            + self.scroll.scroll_px_offset_for_scrollbar().y
+            <= px(2.);
+        let has_older = messages.len() == self.limit;
+        update_message_rows(
+            &self.scroll,
+            &self.messages,
+            self.has_older,
+            &messages,
+            has_older,
+        );
+        self.has_older = has_older;
+        self.messages = messages;
+        if follow && self.messages.last().map(message::text_row) != old_tail {
+            self.scroll_to_row(self.scroll.item_count());
+        }
+    }
+
     fn refresh(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let st = &self.net.st;
-        let old_tail = self.messages.last().and_then(|m| m["pkt"].as_u64());
-        let follow = self.scroll.max_offset().height + self.scroll.offset().y <= px(2.);
+        let st = self.net.st.clone();
         let mut online = st.peers.snapshot();
         online.sort_by(|a, b| a.nickname.cmp(&b.nickname).then(a.key.cmp(&b.key)));
         self.contacts = st
@@ -389,7 +505,7 @@ impl Chat {
             }
         }
         if !self.key.is_empty() {
-            self.messages = st.history.read_history(&self.key, self.limit);
+            self.replace_messages(st.history.read_history(&self.key, self.limit));
         }
         if self
             .text_selection
@@ -400,9 +516,6 @@ impl Chat {
         }
         let unread = self.contacts.iter().map(|c| u64::from(c.unread)).sum();
         self.desktop.update_unread(unread, w);
-        if follow && self.messages.last().and_then(|m| m["pkt"].as_u64()) != old_tail {
-            self.scroll.scroll_to_bottom();
-        }
         if w.is_window_active() && self.settings.is_none() && self.picker.is_none() {
             if st.config().auto_open_secret {
                 for m in self
@@ -441,6 +554,11 @@ impl Chat {
             self.input.read(cx).value().to_string();
         self.limit = 300;
         self.text_selection = None;
+        if self.key != key {
+            self.messages.clear();
+            self.has_older = false;
+            self.scroll.reset(0);
+        }
         self.key = key;
         self.close_find(w, cx);
         self.settings = None;
@@ -468,7 +586,7 @@ impl Chat {
             .update(cx, |s, cx| s.set_value(draft.text.clone(), w, cx));
         self.password.update(cx, |s, cx| s.set_value("", w, cx));
         self.refresh(w, cx);
-        self.scroll.scroll_to_bottom();
+        self.scroll_to_row(self.scroll.item_count());
         cx.focus_view(&self.input, w);
     }
     fn job<F>(&self, f: F, cx: &mut Context<Self>)
@@ -534,6 +652,7 @@ impl Chat {
             let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
             let _ = weak.update_in(cx, |s, w, cx| {
                 s.sending = false;
+                let follow = result.is_ok() && s.key == key;
                 match result {
                     Err(e) => s.status = e,
                     Ok(()) => {
@@ -548,10 +667,12 @@ impl Chat {
                         if s.key == key && s.input.read(cx).value().as_ref() == text {
                             s.input.update(cx, |i, cx| i.set_value("", w, cx));
                         }
-                        s.scroll.scroll_to_bottom();
                     }
                 }
                 s.refresh(w, cx);
+                if follow {
+                    s.scroll_to_row(s.scroll.item_count());
+                }
             });
         })
         .detach();
@@ -627,6 +748,8 @@ impl Chat {
                     if s.key == k {
                         s.key.clear();
                         s.messages.clear();
+                        s.has_older = false;
+                        s.scroll.reset(0);
                     }
                     s.drafts.remove(&k);
                 } else {
@@ -806,8 +929,7 @@ impl Chat {
             let i = hits[self.find_index];
             let m = &self.messages[i];
             self.highlighted = Some((m["dir"] == "out", number(m, "pkt") as u32));
-            self.scroll
-                .scroll_to_item(i + usize::from(self.messages.len() == self.limit));
+            self.scroll_to_row(i + usize::from(self.has_older));
         }
         cx.notify();
     }
