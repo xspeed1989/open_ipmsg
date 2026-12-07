@@ -9,7 +9,7 @@ use gpui_component::{
     v_flex, Disableable, IconName, Sizable,
 };
 const BC_TIP: &str = "此处发出的每条消息都会广播给全网络所有客户端；其他人发来的广播也汇集在这里。";
-const EMOJI:&str="😊 😂 🤣 😍 😜 😎 🤔 😅 😭 😡 🥺 😴 🤯 🥳 😇 🙃 😱 🤡 😏 😬 🙄 😮 😯 😲 🥱 😪 🤤 😷 🤒 🤕 🤢 🥶 🥵 😵 🤠 🥸 👍 👎 👌 ✌️ 🤝 🙏 👏 💪 🫶 👋 🙌 🤟 🤘 👊 ✊ 🫰 🖐️ 💅 💯 🔥 🎉 🎁 ⚡ ☀️ 🌙 🌈 ⭐ ❤️ 🧡 💛 💚 💙 💜 🤍 💔 💖 💘 💝 🌹 🎂 🍎 🍜 ☕ 🍺 ⚽";
+const EMOJI: &str = "😊 😂 🤣 😍 😜 😎 🤔 😅 😭 😡 🥺 😴 🤯 🥳 😇 🙃 😱 🤡 😏 😬 🙄 😮 😯 😲 🥱 😪 🤤 😷 🤒 🤕 🤢 🥶 🥵 😵 🤠 🥸 👍 👎 👌 ✌️ 🤝 🙏 👏 💪 🫶 👋 🙌 🤟 🤘 👊 ✊ 🫰 🖐️ 💅 💯 🔥 🎉 🎁 ⚡ ☀️ 🌙 🌈 ⭐ ❤️ 🧡 💛 💚 💙 💜 🤍 💔 💖 💘 💝 🌹 🎂 🍎 🍜 ☕ 🍺 ⚽";
 impl Contact {
     fn meta(&self) -> String {
         if self.key == BROADCAST {
@@ -318,45 +318,43 @@ impl Chat {
                         .map(|t| t.format("%m-%d %H:%M").to_string())
                         .unwrap_or_default()
                 );
-                list = list.child(
-                    v_flex()
-                        .id(("hit", i))
-                        .px(px(12.))
-                        .py(px(7.))
-                        .flex_none()
-                        .cursor_pointer()
-                        .hover(move |d| d.bg(sk.hover))
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(12.))
-                                .text_color(sk.sub)
-                                .child(title),
-                        )
-                        .child(div().truncate().text_size(px(12.5)).child(desc))
-                        .on_click(cx.listener(move |s, _, w, cx| {
-                            s.select(k.clone(), w, cx);
-                            let id = (dir, pkt);
-                            if !s
-                                .messages
-                                .iter()
-                                .any(|m| (m["dir"] == "out", number(m, "pkt") as u32) == id)
-                            {
-                                s.limit = usize::MAX;
-                                s.refresh(w, cx);
-                            }
-                            if let Some(i) = s
-                                .messages
-                                .iter()
-                                .position(|m| (m["dir"] == "out", number(m, "pkt") as u32) == id)
-                            {
-                                s.highlighted = Some(id);
-                                s.scroll
-                                    .scroll_to_item(i + usize::from(s.messages.len() == s.limit));
-                                cx.notify();
-                            }
-                        })),
-                );
+                list =
+                    list.child(
+                        v_flex()
+                            .id(("hit", i))
+                            .px(px(12.))
+                            .py(px(7.))
+                            .flex_none()
+                            .cursor_pointer()
+                            .hover(move |d| d.bg(sk.hover))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(sk.sub)
+                                    .child(title),
+                            )
+                            .child(div().truncate().text_size(px(12.5)).child(desc))
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.select(k.clone(), w, cx);
+                                let id = (dir, pkt);
+                                if !s
+                                    .messages
+                                    .iter()
+                                    .any(|m| (m["dir"] == "out", number(m, "pkt") as u32) == id)
+                                {
+                                    s.limit = usize::MAX;
+                                    s.refresh(w, cx);
+                                }
+                                if let Some(i) = s.messages.iter().position(|m| {
+                                    (m["dir"] == "out", number(m, "pkt") as u32) == id
+                                }) {
+                                    s.highlighted = Some(id);
+                                    s.scroll_to_row(i + usize::from(s.has_older));
+                                    cx.notify();
+                                }
+                            })),
+                    );
             }
             if self.hits.is_empty() {
                 list = list.child(group_head(tr("没有匹配记录").into(), sk));
@@ -1121,6 +1119,51 @@ impl Chat {
         }
         bar
     }
+    fn message_item(&self, ix: usize, sk: Skin, w: &Window, cx: &Context<Self>) -> Div {
+        let item = v_flex().px(px(18.));
+        if self.has_older && ix == 0 {
+            return item.child(
+                Button::new("older")
+                    .ghost()
+                    .label(tr("加载更早消息"))
+                    .on_click(cx.listener(|s, _, w, cx| {
+                        s.limit = s.limit.saturating_add(300);
+                        s.refresh(w, cx)
+                    })),
+            );
+        }
+        let i = ix - usize::from(self.has_older);
+        let m = &self.messages[i];
+        let day = super::message::separator_day(&self.messages, i);
+        item.when_some(day, |item, day| {
+            item.child(
+                h_flex().justify_center().mt(px(8.)).mb(px(14.)).child(
+                    div()
+                        .py(px(2.))
+                        .px(px(8.))
+                        .rounded(px(3.))
+                        .bg(sk.tint)
+                        .line_height(px(12.))
+                        .text_size(px(11.))
+                        .text_color(sk.sub)
+                        .child(
+                            div()
+                                .relative()
+                                .top(px(1.))
+                                .child(super::message::day_label(day)),
+                        ),
+                ),
+            )
+        })
+        .child(self.row(
+            i,
+            m,
+            sk,
+            (w.viewport_size().width - px(60. + 232. + 36.)) * 0.62,
+            cx,
+        ))
+    }
+
     fn conversation(&self, sk: Skin, w: &mut Window, cx: &Context<Self>) -> Div {
         let mut pane = v_flex().relative().min_w_0().flex_1().h_full().bg(sk.chat);
         if self.key.is_empty() {
@@ -1138,61 +1181,17 @@ impl Chat {
                         .child(tr("局域网内基于 IPMsg 协议（UDP/TCP 2425）")),
                 );
         }
-        let mut msgs = v_flex()
-            .id("messages")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .px(px(18.))
-            .pt(px(16.))
-            .pb(px(4.));
-        if self.messages.len() == self.limit {
-            msgs = msgs.child(
-                Button::new("older")
-                    .ghost()
-                    .label(tr("加载更早消息"))
-                    .on_click(cx.listener(|s, _, w, cx| {
-                        s.limit = s.limit.saturating_add(300);
-                        s.refresh(w, cx)
-                    })),
-            );
-        }
-        let mut day = None;
-        for (i, m) in self.messages.iter().enumerate() {
-            let date = super::message::local_time(m).map(|t| t.date_naive());
-            let mut item = v_flex().flex_none();
-            if date != day {
-                day = date;
-                if let Some(day) = day {
-                    item = item.child(
-                        h_flex().justify_center().mt(px(8.)).mb(px(14.)).child(
-                            div()
-                                .py(px(2.))
-                                .px(px(8.))
-                                .rounded(px(3.))
-                                .bg(sk.tint)
-                                .line_height(px(12.))
-                                .text_size(px(11.))
-                                .text_color(sk.sub)
-                                .child(
-                                    div()
-                                        .relative()
-                                        .top(px(1.))
-                                        .child(super::message::day_label(day)),
-                                ),
-                        ),
-                    );
-                }
-            }
-            msgs = msgs.child(item.child(self.row(
-                i,
-                m,
-                sk,
-                (w.viewport_size().width - px(60. + 232. + 36.)) * 0.62,
-                cx,
-            )));
-        }
+        let chat = cx.weak_entity();
+        // 让 GPUI 按需测量真实气泡，不另外维护一套文本和附件的高度计算。
+        let msgs = list(self.scroll.clone(), move |ix, w, cx| {
+            chat.update(cx, |s, cx| s.message_item(ix, sk, w, cx))
+                .unwrap_or_else(|_| div())
+                .into_any_element()
+        })
+        .flex_1()
+        .min_h_0()
+        .pt(px(16.))
+        .pb(px(4.));
         pane = pane
             .child(self.header(sk, cx))
             .when(self.finding, |d| d.child(self.find_bar(sk, cx)))

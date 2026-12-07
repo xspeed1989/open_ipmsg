@@ -449,7 +449,12 @@ impl ListState {
             .scrollbar_drag_start_height
             .unwrap_or_else(|| state.items.summary().height);
 
-        Size::new(Pixels::ZERO, Pixels::ZERO.max(height - bounds.size.height))
+        // 滚轮和拖动都计入内边距，滚动条的末端也必须与它们一致。
+        let padding = state.last_padding.unwrap_or_default();
+        Size::new(
+            Pixels::ZERO,
+            Pixels::ZERO.max(height + padding.top + padding.bottom - bounds.size.height),
+        )
     }
 
     /// Returns the current scroll offset adjusted for the scrollbar
