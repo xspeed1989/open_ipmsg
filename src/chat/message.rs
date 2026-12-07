@@ -436,7 +436,16 @@ impl Chat {
                 .unwrap_or_default()
                 .eq_ignore_ascii_case("webm")
         {
+            let format = p
+                .extension()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
             if let Err(e) = crate::viewer::open(p, cx) {
+                // 保留图片格式和失败原因，排查时不必提供本地文件路径。
+                self.net
+                    .st
+                    .diag(&format!("viewer-open-failed format={format} error={e:?}"));
                 self.error(e, cx)
             }
         } else {
