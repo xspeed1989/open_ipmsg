@@ -1120,7 +1120,9 @@ impl Chat {
         bar
     }
     fn message_item(&self, ix: usize, sk: Skin, w: &Window, cx: &Context<Self>) -> Div {
-        let item = v_flex().px(px(18.));
+        // 列表项必须撑满列表宽度：虚拟列表按项自身宽度布局，不撑满时
+        // 整行会缩到内容宽度，自己的气泡就贴不到右侧（看起来像被挤到中间）。
+        let item = v_flex().w_full().px(px(18.));
         if self.has_older && ix == 0 {
             return item.child(
                 Button::new("older")
