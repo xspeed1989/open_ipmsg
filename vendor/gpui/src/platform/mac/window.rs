@@ -581,6 +581,8 @@ impl MacWindow {
             show,
             display_id,
             window_min_size,
+            // macOS 用原生窗饰，这里只是把字段解构出来免得出现「未匹配字段」的编译错误。
+            decorations: _,
             tabbing_identifier,
         }: WindowParams,
         executor: ForegroundExecutor,
