@@ -282,11 +282,28 @@ impl Chat {
         })
         .detach();
         let desktop = crate::desktop::Desktop::new(&net.st.config(), actions, &rt);
-        if desktop.has_tray {
-            let close = desktop.close_handler();
+        // 关窗时先把窗口位置记进配置：有托盘就隐藏到托盘，没托盘就正常关闭（随后退出）。
+        let close = if desktop.has_tray {
+            let base = desktop.close_handler();
+            let st = net.st.clone();
+            Some(move |w: &mut gpui::Window| {
+                Self::remember_window(&st, w);
+                base(w);
+            })
+        } else {
+            None
+        };
+        {
+            let st = net.st.clone();
             w.on_window_should_close(cx, move |w, _| {
-                close(w);
-                false
+                Self::remember_window(&st, w);
+                match &close {
+                    Some(close) => {
+                        close(w);
+                        false
+                    }
+                    None => true,
+                }
             });
         }
         cx.spawn_in(w, async move |weak, cx| {
@@ -420,6 +437,37 @@ impl Chat {
                     self.desktop.notify_message(key, &self.rt);
                 }
             }
+        }
+    }
+    /// 隐藏到托盘/退出前，把窗口位置与尺寸写进配置。
+    ///
+    /// 进程内的 hide/show 由 `Desktop` 记在内存里就够了；但用户可能关掉窗口后直接
+    /// 退出程序，下次启动还想要原来的大小 —— 那只能落盘。
+    /// 自绘标题栏的 X 与系统关闭都会走这里：先记窗口位置，再隐藏到托盘。
+    ///
+    /// gpui_component 的标题栏按钮默认直接 `remove_window()`，绕开 `on_window_should_close`，
+    /// 所以「记住尺寸」必须挂在这个闭包里，不能只挂在系统关闭事件上。
+    fn close_with_memory(&self) -> impl Fn(&mut gpui::Window) + Clone + 'static {
+        let base = self.desktop.close_handler();
+        let st = self.net.st.clone();
+        move |w: &mut gpui::Window| {
+            Self::remember_window(&st, w);
+            base(w);
+        }
+    }
+    fn remember_window(st: &std::sync::Arc<crate::state::AppState>, w: &gpui::Window) {
+        let b = w.bounds();
+        let mut cfg = st.config();
+        cfg.win_bounds = vec![
+            b.origin.x.into(),
+            b.origin.y.into(),
+            b.size.width.into(),
+            b.size.height.into(),
+        ];
+        cfg.win_maximized = w.is_maximized();
+        st.set_config(cfg);
+        if let Err(e) = st.persist_config() {
+            crate::oim_log!("保存窗口尺寸失败: {e}");
         }
     }
     fn scroll_to_row(&self, item_ix: usize) {

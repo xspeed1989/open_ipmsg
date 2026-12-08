@@ -47,6 +47,29 @@ use gpui::{AppContext, Application, WindowOptions};
 use gpui_component::Root;
 use std::sync::Arc;
 
+/// 从配置还原上次的窗口位置与尺寸。
+///
+/// 只在四项都齐全时才用：配置被手工改坏或来自旧版本时，宁可回到居中默认尺寸，
+/// 也不要让窗口跑到屏幕外（负坐标 / 0 尺寸都会让用户找不到窗口）。
+fn saved_window_bounds(cfg: &state::Config) -> Option<gpui::WindowBounds> {
+    let v = &cfg.win_bounds;
+    if v.len() != 4 {
+        return None;
+    }
+    if v.iter().any(|x| !x.is_finite()) || v[2] < 320.0 || v[3] < 240.0 {
+        return None;
+    }
+    let bounds = gpui::Bounds {
+        origin: gpui::point(gpui::px(v[0]), gpui::px(v[1])),
+        size: gpui::size(gpui::px(v[2]), gpui::px(v[3])),
+    };
+    Some(if cfg.win_maximized {
+        gpui::WindowBounds::Maximized(bounds)
+    } else {
+        gpui::WindowBounds::Windowed(bounds)
+    })
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     state::set_log_enabled(std::env::args().any(|s| s == "--log"));
     if std::env::args().any(|s| s == "--selftest") {
@@ -139,6 +162,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let net = rt.block_on(net::start_network(st.clone(), protocol::DEFAULT_PORT))?;
     let handle = rt.handle().clone();
     Application::new().with_assets(skin::Assets).run(move |cx| {
+        // 上次关闭时的窗口位置/尺寸（跨重启恢复；进程内的托盘 hide/show 由 Desktop 记）
+        let cfg = net.st.config();
         gpui_component::init(cx);
         chat::bind_composer_keys(cx);
         skin::install_prompts(cx);
@@ -152,10 +177,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         cx.open_window(
             WindowOptions {
                 app_id: Some("io.github.open-ipmsg.app".into()),
-                window_bounds: Some(gpui::WindowBounds::centered(
-                    gpui::size(gpui::px(980.), gpui::px(660.)),
-                    cx,
-                )),
+                window_bounds: Some(match saved_window_bounds(&cfg) {
+                    Some(bounds) => {
+                        if let gpui::WindowBounds::Windowed(b) = &bounds {
+                            oim_log!(
+                                "[window] 启动按上次的尺寸恢复 {:.0}x{:.0} @ {:.0},{:.0}",
+                                f32::from(b.size.width), f32::from(b.size.height),
+                                f32::from(b.origin.x), f32::from(b.origin.y)
+                            );
+                        }
+                        bounds
+                    }
+                    None => gpui::WindowBounds::centered(
+                        gpui::size(gpui::px(980.), gpui::px(660.)),
+                        cx,
+                    ),
+                }),
                 window_min_size: Some(gpui::size(gpui::px(780.), gpui::px(520.))),
                 window_decorations: Some(gpui::WindowDecorations::Client),
                 titlebar: Some(gpui::TitlebarOptions {

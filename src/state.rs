@@ -87,6 +87,14 @@ pub struct Config {
     /// `set_autostart` 命令完成，本字段只保存用户的选择。
     #[serde(default)]
     pub autostart: bool,
+    /// 主窗口上次的位置与尺寸 [x, y, w, h]（逻辑像素）；空 = 首次运行用默认尺寸。
+    /// 隐藏到托盘再打开、或重启程序，都按它恢复 —— 有些平台 hide/show 之后窗口
+    /// 会按默认尺寸重新映射，只靠进程内记忆修不好跨重启的情况。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub win_bounds: Vec<f32>,
+    /// 上次关闭窗口时是否最大化
+    #[serde(default)]
+    pub win_maximized: bool,
 }
 
 fn default_absence_text() -> String {
@@ -140,6 +148,8 @@ impl Default for Config {
             agent_addr: String::new(),
             master_addr: String::new(),
             allow_send_list: default_true(),
+            win_bounds: Vec::new(),
+            win_maximized: false,
             ipdict_enabled: default_true(),
             dir_mode: String::new(),
             v6_mcast: default_true(),

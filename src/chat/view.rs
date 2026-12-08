@@ -1282,7 +1282,7 @@ impl Render for Chat {
         let title = crate::skin::titlebar(
             sk,
             w,
-            self.desktop.close_handler(),
+            self.close_with_memory(),
             self.desktop.minimize_handler(),
         );
         let body = h_flex()
