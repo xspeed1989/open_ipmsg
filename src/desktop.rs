@@ -29,6 +29,9 @@ enum TrayUpdate {
 
 pub struct Desktop {
     actions: Sender<Action>,
+    /// 隐藏前记下的窗口尺寸：Wayland 合成器在窗口重新映射后经常把尺寸丢掉
+    /// （或者重新平铺），于是每次从托盘打开都回到默认大小。恢复时补回去。
+    restore: std::sync::Arc<std::sync::Mutex<Option<(bool, gpui::Size<gpui::Pixels>)>>>,
     _keys: Option<GlobalHotKeyManager>,
     bindings: Vec<(u32, Action)>,
     pub has_tray: bool,
@@ -103,6 +106,7 @@ impl Desktop {
         let has_tray = tray.is_some();
         Self {
             actions: tx,
+            restore: Default::default(),
             _keys: keys,
             bindings,
             has_tray,
@@ -151,20 +155,60 @@ impl Desktop {
     pub fn minimize_handler(&self) -> impl Fn(&mut gpui::Window) + Clone + 'static {
         #[cfg(target_os = "linux")]
         let hide_to_tray = self.tray.is_some() && gpui::guess_compositor() == "Wayland";
+        let restore = self.restore.clone();
         move |w| {
             // Wayland compositors can ignore set_minimized. Only hide if the tray can restore us.
             #[cfg(target_os = "linux")]
             if hide_to_tray {
+                Self::remember(&restore, w);
                 w.hide_window();
                 return;
             }
             w.minimize_window();
         }
     }
+    /// 从托盘恢复时把窗口尺寸改回隐藏前的大小；尺寸相同就不动（避免无谓的重排）。
+    pub fn restore_size(&self, w: &mut gpui::Window) {
+        let saved = match self.restore.lock() {
+            Ok(mut slot) => slot.take(),
+            Err(_) => None,
+        };
+        if let Some((maximized, size)) = saved {
+            // 最大化的窗口在部分合成器上重新映射后会掉回普通窗口，补一次 zoom。
+            if maximized && !w.is_maximized() {
+                crate::oim_log!("[window] 从托盘恢复最大化");
+                w.zoom_window();
+                return;
+            }
+            let now = w.bounds().size;
+            if now != size {
+                crate::oim_log!(
+                    "[window] 从托盘恢复尺寸 {:.0}x{:.0} -> {:.0}x{:.0}",
+                    f32::from(now.width), f32::from(now.height), f32::from(size.width), f32::from(size.height)
+                );
+                w.resize(size);
+            } else {
+                crate::oim_log!(
+                    "[window] 从托盘恢复，尺寸未变 {:.0}x{:.0}",
+                    f32::from(now.width), f32::from(now.height)
+                );
+            }
+        }
+    }
+    fn remember(
+        restore: &std::sync::Arc<std::sync::Mutex<Option<(bool, gpui::Size<gpui::Pixels>)>>>,
+        w: &gpui::Window,
+    ) {
+        if let Ok(mut slot) = restore.lock() {
+            *slot = Some((w.is_maximized(), w.bounds().size));
+        }
+    }
     pub fn close_handler(&self) -> impl Fn(&mut gpui::Window) + Clone + 'static {
         let tray = self.tray.clone();
+        let restore = self.restore.clone();
         move |w| {
             if let Some(_tray) = &tray {
+                Self::remember(&restore, w);
                 w.hide_window();
                 #[cfg(target_os = "linux")]
                 let _ = _tray.send(TrayUpdate::Hidden);

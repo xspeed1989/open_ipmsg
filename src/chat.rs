@@ -386,6 +386,8 @@ impl Chat {
             Open(key) => {
                 cx.activate(true);
                 w.activate_window();
+                // 重新映射后合成器常把尺寸丢掉，恢复隐藏前的大小（详见 Desktop::restore）
+                self.desktop.restore_size(w);
                 let pending = key.or_else(|| {
                     self.contacts
                         .iter()
