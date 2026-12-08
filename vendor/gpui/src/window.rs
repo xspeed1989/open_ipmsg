@@ -969,6 +969,7 @@ impl Window {
                 show,
                 display_id,
                 window_min_size,
+                decorations: window_decorations.unwrap_or(WindowDecorations::Server),
                 #[cfg(target_os = "macos")]
                 tabbing_identifier,
             },

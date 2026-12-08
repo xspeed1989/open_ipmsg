@@ -100,7 +100,12 @@ struct ShellSurface {
 }
 
 impl ShellSurface {
-    fn new(globals: &Globals, parent: Option<XdgToplevel>, min_size: Option<Size<Pixels>>) -> Self {
+    fn new(
+        globals: &Globals,
+        parent: Option<XdgToplevel>,
+        min_size: Option<Size<Pixels>>,
+        decorations: crate::WindowDecorations,
+    ) -> Self {
         let qh = &globals.qh;
         let surface = globals.compositor.create_surface(qh, ());
         let xdg_surface = globals.wm_base.get_xdg_surface(&surface, qh, surface.id());
@@ -119,6 +124,11 @@ impl ShellSurface {
             .decoration_manager
             .as_ref()
             .map(|m| m.get_toplevel_decoration(&toplevel, qh, surface.id()));
+        // 必须在首次 commit 之前表态，否则合成器按服务端装饰映射，界面里就会出现
+        // 「系统标题栏 + 应用自绘标题栏」两条（协议允许 set_mode 之后再改，但先表过态更稳）。
+        if let Some(d) = &decoration {
+            d.set_mode(decorations.to_xdg());
+        }
         let viewport = globals
             .viewporter
             .as_ref()
@@ -365,7 +375,7 @@ impl WaylandWindow {
             None
         };
         let initial_fullscreen = params.initial_fullscreen;
-        let shell = ShellSurface::new(&globals, parent, params.window_min_size);
+        let shell = ShellSurface::new(&globals, parent, params.window_min_size, params.decorations);
         if params.kind == WindowKind::Floating && !params.is_resizable {
             let size = params.bounds.size;
             // Fixed-size transient windows float even when this app has no focused parent.
@@ -1081,7 +1091,12 @@ impl PlatformWindow for WaylandWindow {
 
         // Hyprland 0.56 does not send an initial configure for a reused,
         // unmapped role. Start a fresh mapping; never present before its ack.
-        let shell = ShellSurface::new(&state.globals, state.shell.parent.clone(), state.min_size);
+        let shell = ShellSurface::new(
+            &state.globals,
+            state.shell.parent.clone(),
+            state.min_size,
+            state.decorations,
+        );
         state.renderer.retarget(&shell.raw_window())?;
         shell.toplevel.set_title(state.title.clone());
         if let Some(id) = &state.app_id {

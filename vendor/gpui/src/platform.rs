@@ -1230,6 +1230,9 @@ pub(crate) struct WindowParams {
     pub display_id: Option<DisplayId>,
 
     pub window_min_size: Option<Size<Pixels>>,
+    /// 创建时就要声明的窗饰风格。xdg-decoration 的 set_mode 必须在首次 commit 之前发出，
+    /// 否则合成器先按默认（服务端装饰）映射，客户端又画一条自绘标题栏 → 两条标题栏。
+    pub decorations: WindowDecorations,
     #[cfg(target_os = "macos")]
     pub tabbing_identifier: Option<String>,
 }
