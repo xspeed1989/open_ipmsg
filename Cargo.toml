@@ -32,6 +32,8 @@ chrono = "0.4"
 regex = "1"
 icu_collator = "2.4"
 icu_locale_core = "2.4"
+icu_properties = "2.4"
+unicode-segmentation = "1"
 async-channel = "2"
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 tiny-skia = "0.11"

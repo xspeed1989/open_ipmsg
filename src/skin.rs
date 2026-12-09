@@ -30,6 +30,13 @@ impl AssetSource for Assets {
         Ok(files)
     }
 }
+struct EmojiFamily(Option<&'static str>);
+impl Global for EmojiFamily {}
+
+pub fn emoji_family(cx: &App) -> Option<&'static str> {
+    cx.try_global::<EmojiFamily>().and_then(|family| family.0)
+}
+
 #[derive(Clone, Copy)]
 pub struct Skin {
     pub rail: Hsla,
@@ -87,6 +94,19 @@ impl Skin {
     pub fn apply(cx: &mut App) {
         let s = Self::get(cx);
         let fonts = cx.text_system().all_font_names();
+        if !cx.has_global::<EmojiFamily>() {
+            let family = if cfg!(target_os = "windows") {
+                "Segoe UI Emoji"
+            } else if cfg!(target_os = "macos") {
+                "Apple Color Emoji"
+            } else {
+                "Noto Color Emoji"
+            };
+            // 未安装彩色字体时保留系统回退，不强制指定不存在的 family。
+            cx.set_global(EmojiFamily(
+                fonts.iter().any(|name| name == family).then_some(family),
+            ));
+        }
         let families = if cfg!(target_os = "linux") {
             [
                 "Noto Sans CJK SC",
