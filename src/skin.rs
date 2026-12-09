@@ -95,17 +95,36 @@ impl Skin {
         let s = Self::get(cx);
         let fonts = cx.text_system().all_font_names();
         if !cx.has_global::<EmojiFamily>() {
-            let family = if cfg!(target_os = "windows") {
-                "Segoe UI Emoji"
+            // 候选按「彩色优先、单色兜底」排列：发行版不一定装 Noto Color Emoji
+            // （Arch 默认就没有，是用户自己装的），有的装的是 Twemoji/JoyPixels；
+            // 全都装不到时退回 Noto Emoji（单色，至少字形是 emoji 而不是豆腐块）。
+            let candidates: &[&'static str] = if cfg!(target_os = "windows") {
+                &["Segoe UI Emoji"]
             } else if cfg!(target_os = "macos") {
-                "Apple Color Emoji"
+                &["Apple Color Emoji"]
             } else {
-                "Noto Color Emoji"
+                &[
+                    "Noto Color Emoji",
+                    "Twemoji Mozilla",
+                    "JoyPixels",
+                    "EmojiOne Color",
+                    "OpenMoji Color",
+                    "Noto Emoji",
+                ]
             };
-            // 未安装彩色字体时保留系统回退，不强制指定不存在的 family。
-            cx.set_global(EmojiFamily(
-                fonts.iter().any(|name| name == family).then_some(family),
-            ));
+            let family = candidates
+                .iter()
+                .copied()
+                .find(|family| fonts.iter().any(|name| name == *family));
+            match family {
+                Some(family) => crate::oim_log!("[font] emoji 字体：{family}"),
+                None => crate::oim_log!(
+                    "[font] 没找到 emoji 字体（试过 {:?}），emoji 交给系统回退，可能显示为单色或方块",
+                    candidates
+                ),
+            }
+            // 未安装时保留系统回退，不强制指定不存在的 family（指定不存在的 family 会 panic）。
+            cx.set_global(EmojiFamily(family));
         }
         let families = if cfg!(target_os = "linux") {
             [
