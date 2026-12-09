@@ -425,6 +425,10 @@ impl TextStyle {
     /// Create a new text style with the given highlighting applied.
     pub fn highlight(mut self, style: impl Into<HighlightStyle>) -> Self {
         let style = style.into();
+        if let Some(family) = style.font_family {
+            self.font_family = family.into();
+            self.font_fallbacks = None;
+        }
         if let Some(weight) = style.font_weight {
             self.font_weight = weight;
         }
@@ -494,6 +498,9 @@ impl TextStyle {
 /// for a single font, uniformly sized and spaced text.
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct HighlightStyle {
+    /// Override the inherited font family for this range only.
+    pub font_family: Option<&'static str>,
+
     /// The color of the text
     pub color: Option<Hsla>,
 
@@ -520,6 +527,7 @@ impl Eq for HighlightStyle {}
 
 impl Hash for HighlightStyle {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        self.font_family.hash(state);
         self.color.hash(state);
         self.font_weight.hash(state);
         self.font_style.hash(state);
@@ -859,6 +867,7 @@ impl From<TextStyle> for HighlightStyle {
 impl From<&TextStyle> for HighlightStyle {
     fn from(other: &TextStyle) -> Self {
         Self {
+            font_family: None,
             color: Some(other.color),
             font_weight: Some(other.font_weight),
             font_style: Some(other.font_style),
@@ -883,6 +892,7 @@ impl HighlightStyle {
     #[must_use]
     pub fn highlight(self, other: HighlightStyle) -> Self {
         Self {
+            font_family: other.font_family.or(self.font_family),
             color: other
                 .color
                 .map(|other_color| {
@@ -1308,6 +1318,7 @@ mod tests {
         );
 
         let mut style_b = HighlightStyle {
+            font_family: None,
             color: Some(red()),
             strikethrough: Some(StrikethroughStyle {
                 thickness: px(2.),
@@ -1340,6 +1351,7 @@ mod tests {
         let mut style_c = expected_style;
 
         let style_d = HighlightStyle {
+            font_family: None,
             color: Some(blue().alpha(0.7)),
             strikethrough: Some(StrikethroughStyle {
                 thickness: px(4.),
@@ -1357,6 +1369,7 @@ mod tests {
         };
 
         let expected_style = HighlightStyle {
+            font_family: None,
             color: Some(red().blend(blue().alpha(0.7))),
             strikethrough: Some(StrikethroughStyle {
                 thickness: px(4.),

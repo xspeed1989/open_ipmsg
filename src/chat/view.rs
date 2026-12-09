@@ -6,7 +6,7 @@ use gpui_component::{
     input::Input,
     menu::ContextMenuExt,
     tooltip::Tooltip,
-    v_flex, Disableable, IconName, Sizable,
+    v_flex, ActiveTheme, Disableable, IconName, Sizable,
 };
 const BC_TIP: &str = "此处发出的每条消息都会广播给全网络所有客户端；其他人发来的广播也汇集在这里。";
 const EMOJI: &str = "😊 😂 🤣 😍 😜 😎 🤔 😅 😭 😡 🥺 😴 🤯 🥳 😇 🙃 😱 🤡 😏 😬 🙄 😮 😯 😲 🥱 😪 🤤 😷 🤒 🤕 🤢 🥶 🥵 😵 🤠 🥸 👍 👎 👌 ✌️ 🤝 🙏 👏 💪 🫶 👋 🙌 🤟 🤘 👊 ✊ 🫰 🖐️ 💅 💯 🔥 🎉 🎁 ⚡ ☀️ 🌙 🌈 ⭐ ❤️ 🧡 💛 💚 💙 💜 🤍 💔 💖 💘 💝 🌹 🎂 🍎 🍜 ☕ 🍺 ⚽";
@@ -412,6 +412,7 @@ impl Chat {
                     .min_w_0()
                     .child(
                         div()
+                            .w_full()
                             .truncate()
                             .text_size(px(15.))
                             .line_height(px(21.))
@@ -426,6 +427,8 @@ impl Chat {
                             .child(
                                 h_flex()
                                     .flex_none()
+                                    // GPUI 测量文本时仍可按字换行，状态必须始终占一整行。
+                                    .whitespace_nowrap()
                                     .pl(px(1.))
                                     .gap(px(4.))
                                     .relative()
@@ -456,6 +459,7 @@ impl Chat {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
                                     .truncate()
                                     .text_color(sk.sub)
                                     .child(c.map(Contact::meta).unwrap_or_default()),
@@ -515,6 +519,7 @@ impl Chat {
                 .overflow_y_scroll()
                 .track_scroll(&self.emoji_scroll)
                 .gap(px(4.));
+            let emoji_family = crate::skin::emoji_family(cx);
             let all = EMOJI.split_whitespace().collect::<Vec<_>>();
             for (row, emojis) in all.chunks(9).enumerate() {
                 let mut r = h_flex().justify_between().flex_none();
@@ -529,6 +534,7 @@ impl Chat {
                             .cursor_pointer()
                             .text_size(px(24.))
                             .line_height(px(24.))
+                            .when_some(emoji_family, |d, family| d.font_family(family))
                             .pt(px(2.))
                             .rounded(px(6.))
                             .hover(move |d| d.bg(sk.hover))
@@ -568,13 +574,15 @@ impl Chat {
                         .h(px(30.))
                         .rounded(px(6.))
                         .tooltip(tr("表情"))
-                        .child(glyph("smile", 22.))
+                        // Ghost Button 的前景色由组件主题控制，直接给 SVG 指定应用配色。
+                        .child(glyph("smile", 22.).text_color(
+                            if self.stickers.is_none() || cx.theme().is_dark() {
+                                sk.text
+                            } else {
+                                sk.sub
+                            },
+                        ))
                         .when(self.stickers.is_none(), |b| b.bg(sk.hover))
-                        .text_color(if self.stickers.is_none() {
-                            sk.text
-                        } else {
-                            sk.sub
-                        })
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.stickers = None;
                             cx.notify();
@@ -589,13 +597,14 @@ impl Chat {
                             .p_0()
                             .rounded(px(6.))
                             .when(self.stickers.is_some(), |b| b.bg(sk.hover))
-                            .child(glyph("heart", 22.))
+                            .child(glyph("heart", 22.).text_color(
+                                if self.stickers.is_some() || cx.theme().is_dark() {
+                                    sk.text
+                                } else {
+                                    sk.sub
+                                },
+                            ))
                             .tooltip(tr("自定义表情"))
-                            .text_color(if self.stickers.is_some() {
-                                sk.text
-                            } else {
-                                sk.sub
-                            })
                             .on_click(cx.listener(|s, _, w, cx| {
                                 match crate::stickers::Stickers::panel(
                                     s.net.clone(),

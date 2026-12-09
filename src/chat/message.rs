@@ -6,12 +6,80 @@ use gpui_component::{
     menu::{ContextMenuExt, PopupMenu},
     v_flex, ActiveTheme,
 };
+use icu_properties::{
+    props::{Emoji, EmojiPresentation},
+    CodePointSetData,
+};
 use std::{
     cell::RefCell,
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
 };
+use unicode_segmentation::UnicodeSegmentation;
+
+fn emoji_ranges(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    let emoji = CodePointSetData::new::<Emoji>();
+    let presentation = CodePointSetData::new::<EmojiPresentation>();
+    text.grapheme_indices(true)
+        .filter_map(move |(start, cluster)| {
+            let base = cluster.chars().next()?;
+            // 整个字素簇用同一个字体，避免拆开 ZWJ、肤色、旗帜和变体选择符。
+            let colored = !cluster.contains('\u{fe0e}')
+                && (presentation.contains(base)
+                    || (emoji.contains(base)
+                        && (cluster.contains('\u{fe0f}') || cluster.ends_with('\u{20e3}'))));
+            colored.then_some(start..start + cluster.len())
+        })
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn emoji_highlights_keep_graphemes_and_existing_styles() {
+    let text = "中👩🏽‍💻❤︎❤️🇨🇳1️⃣1☀️👍等";
+    let ranges: Vec<_> = emoji_ranges(text).collect();
+    assert_eq!(
+        ranges.iter().map(|r| &text[r.clone()]).collect::<Vec<_>>(),
+        ["👩🏽‍💻", "❤️", "🇨🇳", "1️⃣", "☀️", "👍"]
+    );
+    let selection = HighlightStyle {
+        background_color: Some(red()),
+        ..Default::default()
+    };
+    let styles: Vec<_> = combine_highlights(
+        [(0..text.len(), selection)],
+        emoji_highlights(text, Some("Noto Color Emoji")),
+    )
+    .collect();
+    assert!(styles
+        .iter()
+        .all(|(_, s)| s.background_color == selection.background_color));
+    assert_eq!(
+        styles
+            .into_iter()
+            .filter(|(_, s)| s.font_family.is_some())
+            .map(|(r, _)| r)
+            .collect::<Vec<_>>(),
+        ranges
+    );
+}
+
+fn emoji_highlights<'a>(
+    text: &'a str,
+    family: Option<&'static str>,
+) -> impl Iterator<Item = (Range<usize>, HighlightStyle)> + 'a {
+    family.into_iter().flat_map(move |family| {
+        emoji_ranges(text).map(move |range| {
+            (
+                range,
+                HighlightStyle {
+                    font_family: Some(family),
+                    ..Default::default()
+                },
+            )
+        })
+    })
+}
 
 pub(super) struct TextSelection {
     row: (bool, u32, u64),
@@ -320,7 +388,13 @@ impl Chat {
         }
     }
 
-    fn marked(&self, text: SharedString, sk: Skin, selection: Option<Range<usize>>) -> StyledText {
+    fn marked(
+        &self,
+        text: SharedString,
+        sk: Skin,
+        selection: Option<Range<usize>>,
+        cx: &App,
+    ) -> StyledText {
         let style = HighlightStyle {
             background_color: Some(
                 if sk.text.l > 0.5 {
@@ -335,8 +409,13 @@ impl Chat {
         };
         let search = self.pattern.iter().flat_map(|r| r.find_iter(&text));
         let styled = StyledText::new(text.clone());
+        // Linux 的 GPUI 每个 run 只传一个 family，主字体优先时已存在的单色字形不会回退。
+        let emoji = emoji_highlights(&text, crate::skin::emoji_family(cx));
         let Some(selection) = selection else {
-            return styled.with_highlights(search.map(|m| (m.range(), style)));
+            return styled.with_highlights(combine_highlights(
+                search.map(|m| (m.range(), style)),
+                emoji,
+            ));
         };
         let selected = HighlightStyle {
             background_color: Some(sk.link.opacity(0.35)),
@@ -360,15 +439,20 @@ impl Chat {
             ]
         });
         styled.with_highlights(combine_highlights(
-            search.collect::<Vec<_>>(),
-            [(selection, selected)],
+            combine_highlights(search, [(selection.clone(), selected)]),
+            emoji,
         ))
     }
 
     fn selectable_body(&self, m: &Value, body: &str, sk: Skin, cx: &Context<Self>) -> Div {
         let body = SharedString::from(body.to_owned());
         let selection = self.text_selection.as_ref().filter(|s| s.matches(m));
-        let styled = self.marked(body.clone(), sk, selection.and_then(TextSelection::range));
+        let styled = self.marked(
+            body.clone(),
+            sk,
+            selection.and_then(TextSelection::range),
+            cx,
+        );
         let layout = styled.layout().clone();
         let mut element = div().relative().child(styled);
         if self.selecting {
@@ -623,7 +707,7 @@ impl Chat {
                             .truncate()
                             .text_size(px(13.))
                             .line_height(px(20.15))
-                            .child(self.marked(name.into(), sk, None)),
+                            .child(self.marked(name.into(), sk, None, cx)),
                     )
                     .child(sub),
             )

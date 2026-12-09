@@ -236,7 +236,10 @@ impl CosmicTextSystemState {
                 "Segoe Fluent Icons",
             ];
 
-            if font.as_swash().charmap().map('m') == 0
+            let is_known_emoji_font = check_is_known_emoji_font(&postscript_name);
+            // 彩色表情字体本来就没有拉丁字母，不能按此判定坏字体并从回退库删除。
+            if !is_known_emoji_font
+                && font.as_swash().charmap().map('m') == 0
                 && !allowed_bad_font_names.contains(&postscript_name.as_str())
             {
                 self.font_system.db_mut().remove_face(font.id());
@@ -248,7 +251,7 @@ impl CosmicTextSystemState {
             self.loaded_fonts.push(LoadedFont {
                 font,
                 features: features.try_into()?,
-                is_known_emoji_font: check_is_known_emoji_font(&postscript_name),
+                is_known_emoji_font,
             });
         }
 
