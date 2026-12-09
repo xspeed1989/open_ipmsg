@@ -165,6 +165,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         // 上次关闭时的窗口位置/尺寸（跨重启恢复；进程内的托盘 hide/show 由 Desktop 记）
         let cfg = net.st.config();
         gpui_component::init(cx);
+        skin::install_emoji_font(cx);
         chat::bind_composer_keys(cx);
         skin::install_prompts(cx);
         locale::set(&net.st.config().lang);

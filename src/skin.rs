@@ -37,6 +37,23 @@ pub fn emoji_family(cx: &App) -> Option<&'static str> {
     cx.try_global::<EmojiFamily>().and_then(|family| family.0)
 }
 
+/// 内置的彩色 emoji 字体（Noto Color Emoji，SIL OFL-1.1，见 assets/fonts/LICENSE-NotoColorEmoji.txt）。
+///
+/// 发行版默认不装 emoji 字体（Arch 连 noto-fonts-emoji 都不是硬依赖），靠系统回退会掉到
+/// 单色符号字体或方块上；二进制里直接带一份，渲染结果就不取决于是谁装的系统。
+const NOTO_EMOJI: &[u8] = include_bytes!("../assets/fonts/NotoColorEmoji.ttf");
+
+/// 把内置字体注册进 GPUI 的字体系统（要在建窗口之前调用）。
+pub fn install_emoji_font(cx: &mut App) {
+    match cx
+        .text_system()
+        .add_fonts(vec![std::borrow::Cow::Borrowed(NOTO_EMOJI)])
+    {
+        Ok(()) => crate::oim_log!("[font] 内置 emoji 字体已注册（Noto Color Emoji）"),
+        Err(e) => crate::oim_log!("[font] 内置 emoji 字体注册失败：{e}"),
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Skin {
     pub rail: Hsla,
