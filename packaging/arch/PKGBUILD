@@ -7,7 +7,7 @@ pkgdesc="局域网即时通讯客户端（IP Messenger 协议，UDP/TCP 2425）"
 arch=('x86_64')
 url="https://github.com/xspeed1989/open_ipmsg"
 license=('MIT')
-depends=('libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'vulkan-icd-loader' 'ffmpeg')
+depends=('libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'vulkan-icd-loader' 'ffmpeg' 'noto-fonts-emoji')
 optdepends=('xdg-desktop-portal: screenshots and Wayland shortcuts')
 makedepends=('git' 'rust' 'clang' 'cmake')
 source=("$pkgname::git+https://github.com/xspeed1989/open_ipmsg.git#tag=v$pkgver")
