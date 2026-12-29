@@ -4799,7 +4799,7 @@ dependencies = [
 
 [[package]]
 name = "open-ipmsg-native"
-version = "0.1.42"
+version = "0.1.43"
 dependencies = [
  "aes",
  "arboard",
