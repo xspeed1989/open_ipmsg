@@ -338,12 +338,13 @@ fn tray(
                         }
                         unread = n;
                     }
-                    Some(TrayUpdate::Hidden) if unread == 0 => {
-                        blank = true;
-                        hint_frames = 3; // blank → logo → blank → logo, then sleep
-                        timer.reset();
+                    // 隐藏到托盘不再闪图标：原来这里会 blank→logo→blank 闪三下当「提示」，
+                    // 用户明确说这是干扰（关窗时托盘图标闪几下）。未读提醒（Unread）的
+                    // 闪烁保留，那是另一个含义。
+                    Some(TrayUpdate::Hidden) => {
+                        hint_frames = 0;
+                        continue;
                     }
-                    Some(TrayUpdate::Hidden) => continue,
                     None => break,
                 },
                 _ = timer.tick(), if unread > 0 || hint_frames > 0 => {
